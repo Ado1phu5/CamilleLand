@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Node / Frontend build
+node_modules/
+web/node_modules/
+web/dist/
+dist/
+build/
+
+# Runtime data, local test evidence & reports (never commit user test data)
+data/
+*.db
+*.sqlite3
+*.log
+screen.png
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+
+# Internal development docs
+ISLAND_CONTRACT.md

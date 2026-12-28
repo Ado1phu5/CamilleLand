@@ -1,0 +1,116 @@
+"""隐私合规规则引擎 R1~R4。"""
+
+import copy
+import threading
+import time
+from collections import deque
+
+from .models import RULES_META
+
+
+def default_rule_config() -> dict:
+    return {
+        "R1": {"enabled": True, "level": "high"},
+        "R2": {"enabled": True, "level": "medium"},
+        "R3": {"enabled": True, "level": "medium"},
+        "R4": {"enabled": True, "level": "medium", "thresholds": {"default": 3, "clipboard": 10}},
+    }
+
+
+_RULE_NAMES = {m["rule_id"]: m["name"] for m in RULES_META}
+
+
+def _merge_config(base: dict, override: dict) -> dict:
+    out = copy.deepcopy(base)
+    if not isinstance(override, dict):
+        return out
+    for rid, val in override.items():
+        if rid not in out or not isinstance(val, dict):
+            continue
+        for k, v in val.items():
+            if k == "thresholds" and isinstance(v, dict):
+                merged_th = dict(out[rid].get("thresholds", {}))
+                for tk, tv in v.items():
+                    try:
+                        merged_th[tk] = max(1, int(tv))
+                    except Exception:
+                        pass
+                out[rid]["thresholds"] = merged_th
+            elif k in out[rid]:
+                out[rid][k] = v
+    return out
+
+
+class RuleEngine:
+    WINDOW_SEC = 10.0
+
+    def __init__(self, config=None):
+        self._lock = threading.RLock()
+        self._config = _merge_config(default_rule_config(), config or {})
+        self._windows: dict[str, deque] = {}
+
+    def get_config(self) -> dict:
+        with self._lock:
+            return copy.deepcopy(self._config)
+
+    def update_config(self, cfg: dict) -> None:
+        with self._lock:
+            self._config = _merge_config(default_rule_config(), cfg or {})
+
+    def _hit(self, rid: str, level: str = None) -> dict:
+        return {"rule_id": rid, "name": _RULE_NAMES[rid], "level": level or self._config[rid]["level"]}
+
+    def evaluate(self, event: dict, agreed: bool) -> list[dict]:
+        with self._lock:
+            cfg = self._config
+            hits = []
+            module = event.get("module", "")
+            messages = str(event.get("messages") or "")
+            action = str(event.get("action") or "")
+            subject = str(event.get("subject") or "APP本身")
+            is_third_party = bool(event.get("is_third_party"))
+
+            if cfg["R1"].get("enabled") and not agreed and module != "permission":
+                hits.append(self._hit("R1"))
+
+            if cfg["R2"].get("enabled") and is_third_party:
+                lvl = "high" if not agreed else cfg["R2"]["level"]
+                hits.append(self._hit("R2", lvl))
+
+            if cfg["R3"].get("enabled") and not agreed and module == "permission":
+                hits.append(self._hit("R3"))
+
+            if cfg["R4"].get("enabled"):
+                try:
+                    cnt = int(event.get("count") or 1)
+                except Exception:
+                    cnt = 1
+                cnt = max(1, cnt)
+                key = f"{action}|{subject}"
+                now = time.time()
+                dq = self._windows.setdefault(key, deque())
+                while dq and now - dq[0][0] > self.WINDOW_SEC:
+                    dq.popleft()
+                dq.append((now, cnt))
+
+                ths = cfg["R4"].get("thresholds", {})
+                combined = (messages + " " + action).lower()
+                is_clip = ("剪贴板" in (messages + action)) or ("clipboard" in combined)
+                threshold = int(ths.get("clipboard", 10) if is_clip else ths.get("default", 3))
+                total = sum(c for _, c in dq)
+                if total > threshold:
+                    hits.append(self._hit("R4"))
+                    # 阶梯触发：窗口累计次数减去阈值，避免同波次连续刷屏
+                    remain = total - threshold
+                    new_dq = deque()
+                    for ts, c in dq:
+                        if remain <= 0:
+                            new_dq.append((ts, c))
+                        elif c > remain:
+                            new_dq.append((ts, c - remain))
+                            remain = 0
+                        else:
+                            remain -= c
+                    self._windows[key] = new_dq
+
+            return hits
