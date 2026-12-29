@@ -116,10 +116,14 @@ class RuleEngine:
             if cfg.get("R5", {}).get("enabled") and module in R5_MODULE_GROUP:
                 group = R5_MODULE_GROUP[module]
                 perm_state = str(event.get("perm_state") or "unknown")
+                times = [t for t in self._perm_req_times.get(group, []) if 0 <= ts_ms - t <= self.R5_PERM_WINDOW_MS]
                 if perm_state == "denied":
-                    hits.append(self._hit("R5", reason=f"{group} 权限当前处于未授予/已拒绝状态(denied)，仍调用敏感接口"))
+                    if times:
+                        delta_ms = ts_ms - max(times)
+                        hits.append(self._hit("R5", reason=f"{group} 权限申请发起后 {delta_ms}ms（结果窗口期内，当前 denied 未确认授予）即调用敏感接口"))
+                    else:
+                        hits.append(self._hit("R5", reason=f"{group} 权限当前处于未授予/已拒绝状态(denied)，仍调用敏感接口"))
                 elif perm_state != "granted":
-                    times = [t for t in self._perm_req_times.get(group, []) if 0 <= ts_ms - t <= self.R5_PERM_WINDOW_MS]
                     if times:
                         delta_ms = ts_ms - max(times)
                         hits.append(self._hit("R5", reason=f"{group} 权限申请发起后 {delta_ms}ms（结果窗口期内）且未确认授予即读取"))

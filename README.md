@@ -219,17 +219,21 @@ MCP Server 同时内置 4 个标准 MCP Prompts（`prompts/list` / `prompts/get`
 | R2 第三方 SDK 私自收集 | medium（同意前升为 high） | 调用栈归属为第三方 SDK 时命中 | `enabled` / `level` |
 | R3 同意前申请敏感权限 | medium | 同意前发生 `permission` 模块权限申请事件 | `enabled` / `level` |
 | R4 高频/超范围读取 | medium | 10s 滑窗内同接口累计 `count` 超阈值后阶梯消费配额触发（默认 `default: 3`、`clipboard: 10`） | `enabled` / `level` / `thresholds` |
-| R5 权限未授予/申请中读取 | medium | ① 实时权限快照 `perm_state == denied` 仍调用对应敏感接口；② 该权限组发起 `requestPermissions` 后 5s 窗口内 `perm_state != granted` 即读取（权限组映射：location/phone/camera/media，读取 `perm_state` 经 1.5s 缓存由 `PackageManager.checkPermission` 获取；应用列表等 AppOps 特殊权限无精确快照时返回 `unknown`，仅按窗口分支判定） | `enabled` / `level` |
+| R5 权限未授予/申请中读取 | medium | ① 实时权限快照 `perm_state == denied` 仍调用对应敏感接口；② 该权限组发起 `requestPermissions` 后 5s 窗口内未确认授予（含窗口期内仍为 `denied`）即读取，`reason` 记录距申请的具体毫秒数（权限组映射：location/phone/camera/media，读取 `perm_state` 经 1.5s 缓存由 `PackageManager.checkPermission` 获取；应用列表等 AppOps 特殊权限无精确快照时返回 `unknown`，仅按窗口分支判定） | `enabled` / `level` |
 
-## 持续集成与待真机回归
+> **R5 真机实测说明与已知边界**：
+> - **权限拒绝抛异常也会捕获**：Android/ColorOS 上定位等权限拒绝后，敏感接口常直接抛 `SecurityException`。Hook 已增强为对 `SecurityException` 调用尝试同样上报（消息标注「权限拒绝抛出异常被拦截」，原异常原样重抛不改变 App 逻辑；非安全类参数异常如 `IllegalArgumentException` 不上报以免产生噪音）。
+> - **权限组按模块粗粒度映射**：`perm_state` 反映的是「该模块对应权限组」的整体状态（如 `phone` 模块看 `READ_PHONE_STATE`）。若模块内个别免权限接口（如部分 SIM 国家码/运营商名接口）在权限拒绝时也能返回，R5 也会命中，判定时可结合具体接口用途复核是否为免权限接口。
+> - **国产 ROM 禁止 shell 撤销权限**：实测一加 ColorOS 禁止 `adb shell pm revoke`（报 `REVOKE_RUNTIME_PERMISSIONS` 缺失，`manage_permissions` 会如实返回 `ok=false` 而非假成功）；需用系统「设置 → 应用管理 → 权限」页撤销，或测试权限弹窗时点「不允许」。另注意：撤销定位等敏感权限可能导致系统重启目标进程，使当前会话断开（属正常系统行为，重连会话即可）。
+
+## 持续集成与真机回归记录
 
 仓库配置了 GitHub Actions（`.github/workflows/ci.yml`）：Windows + Python 3.11 跑 4 套纯离线单测（不依赖真机，共 49 项），Ubuntu 跑 Vue 前端构建检查。
 
-以下涉及真机/设备交互的改动已具备离线单测覆盖，真机回归需设备可用时验证：
-
-1. **多 Gadget 并存不串包**：两个不同重签名测试包同时在后台存活时，各自监听独立随机端口；后重连其中一个包的 `launch_mode="gadget"` 会话只 attach 到该包进程。
-2. **加固/慢启动包自动重连**：冷启动连接超时或首次 RPC 失败时，自动停止失败会话并退避重试，`gadget_job_status` 的 `done` 与会话真实 `running` 一致，3 次全败时如实报 `error`。
-3. **R5 真机表现**：拒绝定位/相机权限后进入对应业务触发读取应报 R5；权限弹窗未点击前 5s 内抢跑读取命中 R5；点「允许」并授予后正常业务读取不误报 R5；Word/Excel 与 `summarize_compliance_issues` 均包含 R5 聚合与整改建议。
+**一加 ColorOS（Android 16）真机回归结果（2026-12-29）**：
+- ✅ **多 Gadget 并存不串包**：监听旧默认端口的测试包（27042）与监听独立随机端口（如 22772）的测试包同时在后台 LISTEN；不传 `gadget_port` 重连后者时自动通过端口记忆找到 22772 并 attach 到目标包自身 PID，另一测试包 PID 与运行完全不受影响。
+- ✅ **独立端口 + 自动重试**：`inject_gadget` 自动写入随机端口并在第 1 次尝试即进入 `running`，`job=done` 与真实会话状态一致；离线单测另覆盖重试 2 次成功、3 次全败 job 标 `error` 分支。
+- ✅ **R5 核心分支真机验证**：权限拒绝后读取命中 R5（denied 分支，含被系统抛 SecurityException 拦截的调用尝试）；权限弹窗停留未点期间发起读取于申请后 6ms 命中 R5（窗口期分支并记录毫秒差）；授予权限后正常读取 `perm_state=granted`、`rules=[]` 不误报；Word/Excel 与 MCP `summarize_compliance_issues` 均正常输出 R5 原因与整改建议。
 
 ## 目录结构
 

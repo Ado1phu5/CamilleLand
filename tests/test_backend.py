@@ -149,6 +149,14 @@ class TestRuleEngine(unittest.TestCase):
         in_win = [h for h in self.engine.evaluate(self._r5_ev("location", "unknown", ts_ms=102000), True) if h["rule_id"] == "R5"]
         self.assertEqual(len(in_win), 1)
         self.assertIn("2000ms", in_win[0]["reason"])
+        # 申请后 1.5s 内 perm_state 已返回 denied 且处于窗口内 -> reason 明确标注窗口期抢跑
+        in_win_denied = [h for h in self.engine.evaluate(self._r5_ev("location", "denied", ts_ms=101500), True) if h["rule_id"] == "R5"]
+        self.assertEqual(len(in_win_denied), 1)
+        self.assertIn("结果窗口期内", in_win_denied[0]["reason"])
+        # 非窗口期 denied -> reason 标注未授予/已拒绝
+        plain_denied = [h for h in self.engine.evaluate(self._r5_ev("location", "denied", ts_ms=109000), True) if h["rule_id"] == "R5"]
+        self.assertEqual(len(plain_denied), 1)
+        self.assertIn("已拒绝状态(denied)", plain_denied[0]["reason"])
         # 5s 窗口外(6s 后) unknown 状态不按时序分支命中
         out_win = [h for h in self.engine.evaluate(self._r5_ev("location", "unknown", ts_ms=106000), True) if h["rule_id"] == "R5"]
         self.assertEqual(out_win, [])

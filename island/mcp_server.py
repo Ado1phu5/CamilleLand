@@ -799,6 +799,7 @@ def build_server(client: IslandClient | None = None) -> Any:
             g = groups.get(key)
             if g is None:
                 msg_label = str(ev.get("messages") or "").strip().splitlines()[0] if ev.get("messages") else ""
+                msg_label = msg_label.split("（权限拒绝抛出异常被拦截", 1)[0]
                 action_label = msg_label[:40] if msg_label else (act or mod or "未知操作")
                 g = {
                     "key": key,

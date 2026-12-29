@@ -196,14 +196,14 @@ function getModulePermState(moduleName) {
 }
 
 // 告警发送：200ms 合并窗口（首条立即 send(count=1)，窗口内累加，到期若有累积再发一条 count=N）
-function alertSend(moduleName, action, messages, arg) {
+function alertSend(moduleName, action, messages, arg, mergeSuffix) {
     try {
         if (!g_enabledModules[moduleName]) return;
     } catch (e) {
         return;
     }
     // 轻量指纹 key（不预先序列化参数）：合并窗口内命中只做计数，避免重复 JSON.stringify 与抓堆栈拖卡主线程
-    var key = String(moduleName) + '|' + String(action);
+    var key = String(moduleName) + '|' + String(action) + (mergeSuffix ? ('|' + mergeSuffix) : '');
     var entry = g_pendingAlerts[key];
     if (!entry) {
         var stacks = '';
@@ -272,6 +272,19 @@ if (!Array.isArray) {
 }
 
 // hook 方法（moduleName 显式指定或通过 g_currentModule 归属）
+// 原方法抛出异常（如权限拒绝抛 SecurityException）时也上报一次调用尝试，并原样重抛异常：
+// 部分 ROM 权限拒绝时接口直接抛异常，若只在正常返回后上报会完全漏掉「拒绝权限后仍调用敏感接口」行为。
+function reportHookException(modName, action, messages, argsRef, err) {
+    try {
+        var errStr = '';
+        try { errStr = String(err); } catch (_) { errStr = ''; }
+        // 仅上报权限/安全策略拒绝类异常（SecurityException），避免 App 常规参数错误(IllegalArgumentException 等)产生噪音
+        if (errStr.indexOf('SecurityException') === -1) return;
+        if (errStr.length > 100) errStr = errStr.slice(0, 100);
+        alertSend(modName, action, String(messages) + '（权限拒绝抛出异常被拦截：' + errStr + '）', function () { return buildArgsString(argsRef); }, 'EX');
+    } catch (_) {}
+}
+
 function hookMethod(targetClass, targetMethod, targetArgs, action, messages, moduleName) {
     var _Class;
     try {
@@ -330,6 +343,9 @@ function hookMethod(targetClass, targetMethod, targetArgs, action, messages, mod
                         var _argRef = arguments;
                         alertSend(modName, mAction, mMessages, function () { return buildArgsString(_argRef); });
                         return temp;
+                    } catch (err) {
+                        reportHookException(modName, mAction, mMessages, arguments, err);
+                        throw err;
                     } finally {
                         g_hookDepth--;
                     }
@@ -401,6 +417,9 @@ function hookApplicationPackageManagerExceptSelf(targetMethod, action, moduleNam
                     var _resRef = temp;
                     alertSend(modName, mAction, function () { return mMethod + '获取的数据为：' + safeStringifyValue(_resRef); }, function () { return buildArgsString(_argRef); });
                     return temp;
+                } catch (err) {
+                    reportHookException(modName, mAction, mAction, arguments, err);
+                    throw err;
                 } finally {
                     g_hookDepth--;
                 }
@@ -591,6 +610,17 @@ function getSystemData() {
                         alertSend(mod, action, '获取相册内容', _lazyArg);
                     }
                     return temp;
+                } catch (err) {
+                    try {
+                        var _uriEx = arguments[0] ? String(arguments[0]) : '';
+                        if ((contact_authority && _uriEx.indexOf(contact_authority) != -1) ||
+                            (calendar_authority && _uriEx.indexOf(calendar_authority) != -1) ||
+                            (browser_authority && _uriEx.indexOf(browser_authority) != -1) ||
+                            (media_authority && _uriEx.indexOf(media_authority) != -1)) {
+                            reportHookException(mod, action, 'ContentResolver.query 敏感URI查询', arguments, err);
+                        }
+                    } catch (_) {}
+                    throw err;
                 } finally {
                     g_hookDepth--;
                 }
