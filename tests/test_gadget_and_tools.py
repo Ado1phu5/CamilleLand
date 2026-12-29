@@ -322,5 +322,236 @@ class TestForceStopSync(unittest.TestCase):
         self.assertIn("force-stop", calls[0])
 
 
+class TestGadgetPortsAndRetry(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gadget_port_test_"))
+        self._ports_patch = patch.object(g, "GADGET_PORTS_FILE", self.tmp / "gadget_ports.json")
+        self._ports_patch.start()
+        with g._recent_lock:
+            self._saved_recent = set(g._recent_ports)
+            g._recent_ports.clear()
+
+    def tearDown(self):
+        with g._recent_lock:
+            g._recent_ports.clear()
+            g._recent_ports.update(self._saved_recent)
+        self._ports_patch.stop()
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def _fake_proc_net_tcp(listen_ports):
+        lines = ["  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"]
+        for p in listen_ports:
+            lines.append(f"   0: 0100007F:{p:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000 10580        0 12345 1 0000000000000000 100 0 0 10 0")
+        # 非 LISTEN(0A) 状态即使占用某高位端口也不应排除
+        lines.append(f"   1: 0100007F:{23456:04X} 0100007F:{80:04X} 06 00000000:00000000 00:00000000 00000000 10580        0 0")
+        return "\n".join(lines).encode()
+
+    def test_pick_free_port_avoids_listening_recent_and_default(self):
+        listening = {27042, 31000}
+        fake_out = self._fake_proc_net_tcp(listening)
+        with patch.object(g, "_run_adb", return_value=fake_out) as m_adb:
+            self.assertEqual(g.list_device_listening_ports("DEV1"), {27042, 31000})
+            picked = {g.pick_free_gadget_port("DEV1") for _ in range(20)}
+            self.assertEqual(len(picked), 20)
+            for p in picked:
+                self.assertTrue(20000 <= p <= 55000)
+                self.assertNotIn(p, listening)
+                self.assertNotEqual(p, 23456)  # TIME_WAIT(06) 不排除，但 23456 也未被随机撞上时不冲突
+            # 显式端口未占用：可用
+            with self.assertRaises(RuntimeError):
+                g.pick_free_gadget_port("DEV1", preferred=27042)
+            with self.assertRaises(ValueError):
+                g.pick_free_gadget_port("DEV1", preferred=80)
+            self.assertEqual(g.pick_free_gadget_port("DEV1", preferred=45678), 45678)
+            # 不触碰真实设备验证 _run_adb 调用参数含 /proc/net/tcp
+            self.assertTrue(any("/proc/net/tcp" in " ".join(c.args[0]) for c in m_adb.call_args_list))
+
+    def test_port_memory_roundtrip_and_session_setup_uses_recalled_port(self):
+        g.remember_gadget_port("DEV1", "com.a.app", 34567)
+        self.assertEqual(g.recall_gadget_port("DEV1", "com.a.app"), 34567)
+        self.assertEqual(g.recall_gadget_port("DEV2", "com.a.app"), 0)
+        self.assertEqual(g.recall_gadget_port("DEV1", "com.b.app"), 0)
+
+        from island.core.session import HookSession
+        import threading
+        sess = HookSession.__new__(HookSession)
+        sess.session_id = "test-gadget-port-sid"
+        sess.package = "com.a.app"
+        sess.options = {"launch_mode": "gadget"}  # 不传 gadget_port，应走记忆端口 34567
+        sess._stop_event = threading.Event()
+        sess.storage = None
+        sess.callbacks = {}
+
+        class _Proc:
+            pid = 4321
+            name = "Gadget"
+
+        class _Dev:
+            def enumerate_processes(self):
+                return [_Proc()]
+
+        class _Sess:
+            pass
+
+        attached = {}
+        class _DM:
+            def add_remote_device(self, addr):
+                attached["addr"] = addr
+                return _Dev()
+
+        class _FM:
+            @staticmethod
+            def get_device_manager():
+                return _DM()
+
+        class _FakeAttachDev(_Dev):
+            def attach(self, pid):
+                attached["pid"] = pid
+                return _Sess()
+
+        class _DM2(_DM):
+            def add_remote_device(self, addr):
+                attached["addr"] = addr
+                return _FakeAttachDev()
+
+        _FM.get_device_manager = staticmethod(lambda: _DM2())
+        adb_calls = []
+
+        def fake_adb(args, serial=None, timeout=8):
+            adb_calls.append(list(args))
+            if args[:2] == ["shell", "pidof"]:
+                return b"4321\n"
+            return b""
+
+        with patch("island.core.session._run_adb", side_effect=fake_adb), \
+             patch.object(HookSession, "_force_stop_sync", return_value=None), \
+             patch.object(HookSession, "_resolve_launcher_comp", return_value="com.a.app/.MainActivity"), \
+             patch.object(HookSession, "_wake_and_start_activity", return_value=None):
+            sess._setup_gadget_device(_FM, "DEV1")
+
+        forwards = [c for c in adb_calls if c[:1] == ["forward"]]
+        self.assertTrue(forwards)
+        self.assertEqual(forwards[0][-1], "tcp:34567")
+        self.assertEqual(attached["pid"], 4321)
+        self.assertTrue(sess._gadget_remote_addr.startswith("127.0.0.1:"))
+
+    @staticmethod
+    def _fake_session(sid, status_seq, stop_flag):
+        st = {"cur": list(status_seq), "state": {"status": status_seq[0], "error": "conn closed" if status_seq[0] == "error" else ""}}
+
+        class _S:
+            session_id = sid
+
+            def get_state(self_inner):
+                cur = st["cur"]
+                val = cur.pop(0) if len(cur) > 1 else cur[0]
+                st["state"] = {"status": val, "error": "conn closed" if val == "error" else ""}
+                return dict(st["state"])
+
+            def stop(self_inner):
+                stop_flag.append(sid)
+
+        return _S()
+
+    def test_retry_stops_failed_session_and_succeeds_on_second_attempt(self):
+        stopped = []
+        created = []
+        seqs = iter([["error"], ["starting", "running", "running"]])
+
+        def create_fn(pkg, mode="frida", options=None):
+            created.append((pkg, mode, dict(options)))
+            return self._fake_session(f"s{len(created)}", next(seqs), stopped)
+
+        logs = []
+        sid, state = g.connect_gadget_session_with_retry(
+            create_fn, "com.demo.app", {"launch_mode": "gadget", "gadget_port": 34567},
+            max_attempts=3, ready_timeout_s=2.0, backoff_s=0.5, poll_interval_s=0.01,
+            log=logs.append, sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(sid, "s2")
+        self.assertEqual(state["status"], "running")
+        self.assertEqual(stopped, ["s1"])  # 失败会话已 stop，成功会话未 stop
+        self.assertEqual(len(created), 2)
+        self.assertTrue(all(o["gadget_port"] == 34567 for _, _, o in created))
+        self.assertTrue(any("第 2 次尝试成功" in t for t in logs))
+
+    def test_retry_all_fail_raises_runtime_error_and_stops_all(self):
+        stopped = []
+        for_kind = 0
+
+        def create_fn(pkg, mode="frida", options=None):
+            nonlocal for_kind
+            for_kind += 1
+            return self._fake_session(f"bad{for_kind}", ["error"], stopped)
+
+        with self.assertRaises(RuntimeError) as ctx:
+            g.connect_gadget_session_with_retry(
+                create_fn, "com.demo.app", {}, max_attempts=3,
+                ready_timeout_s=0.2, backoff_s=0.1, poll_interval_s=0.01, sleep_fn=lambda _s: None,
+            )
+        self.assertIn("3 次", str(ctx.exception))
+        self.assertIn("conn closed", str(ctx.exception))
+        self.assertEqual(stopped, ["bad1", "bad2", "bad3"])
+
+    def test_retry_timeout_stuck_starting_stops_session(self):
+        stopped = []
+
+        def create_fn(pkg, mode="frida", options=None):
+            return self._fake_session("stuck1", ["starting"], stopped)
+
+        with self.assertRaises(RuntimeError):
+            g.connect_gadget_session_with_retry(
+                create_fn, "com.demo.app", {}, max_attempts=1,
+                ready_timeout_s=0.06, backoff_s=0.01, poll_interval_s=0.01, sleep_fn=lambda s: __import__("time").sleep(min(s, 0.01)),
+            )
+        self.assertEqual(stopped, ["stuck1"])
+
+    def test_submit_gadget_job_truthful_status_and_port_forward(self):
+        serial = "offline-serial-port-test"
+        build_calls = []
+
+        def fake_build(**kw):
+            build_calls.append(kw)
+            return {"installed": True, "package": kw["package"], "serial": kw["serial"], "gadget_port": kw["gadget_port"] or 34567}
+
+        jids = []
+        try:
+            with patch.object(g, "build_and_install_gadget", side_effect=fake_build):
+                # 1) on_built 抛错 -> job 必须是 error 且 session_id 为空
+                jid1 = g.submit_gadget_job(
+                    {"serial": serial, "package": "com.demo.app", "gadget_port": 34567},
+                    on_built=lambda _r: (_ for _ in ()).throw(RuntimeError("Gadget 会话自动连接 3 次均未进入 running")),
+                )
+                jids.append(jid1)
+                # 2) on_built 成功 -> job done 且带 session_id
+                jid2 = g.submit_gadget_job(
+                    {"serial": serial + "2", "package": "com.demo.app"},
+                    on_built=lambda r: "sid-ok-" + str(r.get("gadget_port")),
+                )
+                jids.append(jid2)
+
+            import time
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                j1, j2 = g.get_job(jid1), g.get_job(jid2)
+                if j1["status"] != "running" and j2["status"] != "running":
+                    break
+                time.sleep(0.02)
+            j1, j2 = g.get_job(jid1), g.get_job(jid2)
+            self.assertEqual(j1["status"], "error")
+            self.assertEqual(j1["session_id"], "")
+            self.assertIn("3 次", j1["error"])
+            self.assertEqual(build_calls[0]["gadget_port"], 34567)
+
+            self.assertEqual(j2["status"], "done")
+            self.assertTrue(j2["session_id"].startswith("sid-ok-"))
+        finally:
+            for jid in jids:
+                with g._JOBS_LOCK:
+                    g.GADGET_JOBS.pop(jid, None)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

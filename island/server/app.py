@@ -30,7 +30,13 @@ from island.core.device import (
     stop_frida_server,
     wireless_adb,
 )
-from island.core.gadget import UPLOADS_DIR, get_job, submit_gadget_job
+from island.core.gadget import (
+    UPLOADS_DIR,
+    connect_gadget_session_with_retry,
+    get_job,
+    log_gadget_job,
+    submit_gadget_job,
+)
 from island.core.models import DATA_DIR, MODULE_LABELS, MODULES, PROJECT_ROOT
 from island.core.report import export_excel, export_word
 from island.server.manager import SessionManager
@@ -182,6 +188,7 @@ def api_gadget_inject(body: dict = Body(default={})):
 
     extra_options = dict(body.get("options") or {})
     pkg_name = package or None
+    requested_port = int(body.get("gadget_port") or 0)
 
     def _on_built(result: dict) -> str:
         nonlocal pkg_name
@@ -191,9 +198,21 @@ def api_gadget_inject(body: dict = Body(default={})):
         opts["device_serial"] = result.get("serial") or serial
         opts["clear_data"] = False
         opts["on_load_wait"] = result.get("on_load_wait", True)
-        sess = manager.create_session(pkg_name, mode="frida", options=opts)
-        return sess.session_id
+        port = int(result.get("gadget_port") or requested_port or 0)
+        if port > 0:
+            opts["gadget_port"] = port
+        sid, _state = connect_gadget_session_with_retry(
+            manager.create_session,
+            pkg_name,
+            opts,
+            max_attempts=3,
+            ready_timeout_s=45.0,
+            backoff_s=3.0,
+            log=lambda m: log_gadget_job(job_id_holder[0], m) if job_id_holder[0] else None,
+        )
+        return sid
 
+    job_id_holder: list[str] = []
     try:
         job_id = submit_gadget_job(
             {
@@ -205,9 +224,11 @@ def api_gadget_inject(body: dict = Body(default={})):
                 "uninstall_first": body.get("uninstall_first", True),
                 "grant_runtime_permissions": body.get("grant_runtime_permissions", False),
                 "custom_inject_class": body.get("custom_inject_class") or None,
+                "gadget_port": requested_port,
             },
             on_built=_on_built,
         )
+        job_id_holder.append(job_id)
     except RuntimeError as e:
         raise HTTPException(status_code=409, detail=str(e))
     return {"job_id": job_id}

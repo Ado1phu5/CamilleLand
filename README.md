@@ -1,5 +1,7 @@
 # CamilleLand
 
+[![CI](https://github.com/Ado1phu5/CamilleLand/actions/workflows/ci.yml/badge.svg)](https://github.com/Ado1phu5/CamilleLand/actions/workflows/ci.yml)
+
 > 基于 [zhengjim/camille](https://github.com/zhengjim/camille) 二次开发的 Android App 隐私合规可视化「中岛」检测工作台。
 
 CamilleLand 将 Camille 的 Frida 敏感接口 Hook 能力与现代化的 Web 中岛工作台结合：手机投屏居中、模块开关与规则在左、实时行为事件流与取证详情在右，内置隐私政策 **T0 同意时间轴**、规则初判、SDK 归属识别、自动取证截图与一键 Word / Excel 合规报告导出。
@@ -18,7 +20,7 @@ CamilleLand 将 Camille 的 Frida 敏感接口 Hook 能力与现代化的 Web �
   - 拉起前体检 ADB 在线状态、CPU 架构、Root（兼容 Magisk `su` 与模拟器 `adb root`）、SELinux 与设备端 server 现状。
   - 非 Root / 非支持架构直接拦截并弹出体检报告与整改建议；设备缺失 frida-server 或版本不一致时，自动下载匹配本机版本的官方包并 Push 启动。
   - 原生区分 `access == jailed` 非 Root 受限模式与 Root Server 模式，不把 ADB fallback 误判为可用 server。
-- **合规规则初判与 SDK 归属**：内置 R1 同意前收集、R2 第三方 SDK 私自收集、R3 同意前申请敏感权限、R4 高频/超范围读取；SDK 匹配采用栈帧包名前缀精确匹配与栈顶优先策略，规则与 SDK 库网页可配置。
+- **合规规则初判与 SDK 归属**：内置 R1 同意前收集、R2 第三方 SDK 私自收集、R3 同意前申请敏感权限、R4 高频/超范围读取、R5 权限未授予/申请中读取（结合设备实时权限状态快照 `perm_state` 与 `requestPermissions` 申请后 5s 窗口判定 denied 仍读取或弹窗未返回抢跑读取）；SDK 匹配采用栈帧包名前缀精确匹配与栈顶优先策略，规则与 SDK 库网页可配置。
 - **延迟实时取证截图**：敏感行为发生后延迟可配置时间（默认 800ms）再实时抓取全新屏幕画面，确保截到异步弹出的权限弹窗等界面结果，而非行为前缓存帧。
 - **自定义 Hook 编辑器**：网页直接添加类名/方法名/参数过滤规则动态下发；支持从调用栈一键 `+ Hook` 反向生成规则。
 - **自动截图留证与报告导出**：SQLite 实时持久化，一键导出 Excel 双 Sheet（问题汇总 + 全量轨迹）与带截图、调用栈、整改建议的 Word 报告。
@@ -27,6 +29,7 @@ CamilleLand 将 Camille 的 Frida 敏感接口 Hook 能力与现代化的 Web �
   - Frida 17 起不再内置 `Java` bridge，仓库已预编译好内嵌 `frida-java-bridge` 的 `island/agent/agent.bundle.js`（普通用户 `git clone` 后无需 Node 编译注入脚本，直接加载即可）。
   - 后端按本机 `frida` 主版本自动选择注入脚本（16.x 用 `agent.js`，17.x 用 `agent.bundle.js`），并自动下载部署与本机主版本一致的 `frida-server`（根权限方式自动兼容 Magisk `su -c`、toybox `su 0` 与模拟器 `adb root`，脚本经 stdin 传输不受 Windows 引号转义影响）。
 - **免 Root 一键 Gadget 注入（重打包重签名）**：左栏「Gadget 注入（免 Root）」一键完成从设备拉取 APK（或上传本地 APK）→ 自动识别 CPU ABI → 自动准备 `apktool` 与**严格匹配本机版本**的官方 `frida-gadget`（校验 ELF 架构与内嵌版本号，防旧版本缓存/遗留文件混入导致协议握手失败）→ `apktool -r` 反编译并在 Application / 启动 Activity 注入 `loadLibrary` → 自动补入 `android.permission.INTERNET`（支持纯 Python 直接修改二进制 AXML 清单，避免部分 ROM/无资源包全量解码编译异常；缺少 INTERNET 会导致内核拒绝 Gadget 创建 socket）→ 写入 `on_load: wait` 配置 → 回编译、`zipalign`、`apksigner` 签名 → 卸载原包（未安装自动跳过卸载）并安装测试包 → 自动通过 `adb forward` 连接进程内 Gadget 并恢复放行冷启动，全程无需 Root 即可抓取首启「同意前收集」。
+  - **独立随机监听端口 + 自动重试**：每个 Gadget 测试包默认写入 `20000~55000` 的独立随机端口（避开多个测试包后台并存时争抢默认 `27042` 导致 `adb forward` 连错别的 App），并自动记忆「设备+包名 → 端口」供后续 `start_session(launch_mode="gadget")` 免填端口重连；安装完成后自动创建会话，若失败/超时/未进入 `running` 会停止失败会话并退避重试，**最多 3 次且仅在会话真正 `running` 时任务才置 `done`**（全失败则 `status=error`，杜绝假完成）。
   - 同一设备并发重复提交 Gadget 注入会被 `409` 拦截并返回进行中的 `job_id`，防止互卸互装与互停会话；会话停止/异常退出时会主动移除 `remove_remote_device` 与端口转发，释放 Gadget 客户端连接槽位。
   - **国产 ROM 安装增强防护提示**：ColorOS / OriginOS / MIUI 等系统首次 USB 安装第三方重签名 APK 时可能弹出「深度扫描 / 开发者身份未验证 / 仍然安装」确认页，需在手机屏幕上手动确认（或在 AI 接入时通过 MCP 的 `get_screen` + `tap_screen` 自动点击确认），安装步骤超时时间已放宽至 600s。
 - **权限预授权与无线调试工具箱**：
@@ -127,7 +130,7 @@ CamilleLand 内置标准 **MCP Server**（`island/mcp_server.py`），可直接�
 - **开箱即用、自动拉起后端**：默认 `stdio` 传输。若本机 `127.0.0.1:18765` 后端未启动，首次调用会自动在后台静默拉起无头后端（日志写入 `data/logs/mcp_autostart_backend.log`，不打开浏览器、不污染 stdio；可用 `CAMILLE_MCP_AUTOSTART=0` 关闭）。
 - **多模态看屏闭环**：`get_screen` 直接返回图片内容给模型查看，支持叠加带像素坐标的参考网格（`grid=true`），配合 `tap_screen` / `press_key` 自动点隐私弹窗「同意/拒绝」。
 - **上下文友好**：`query_events` 支持 `only_risk`、`verdict_level`、`subject`、`agreed`（同意前后）、`module` 组合过滤；默认精简模式截断长参数、调用栈只保留前 5 行（`stack_top`），`last_id` 游标分页，避免几千条堆栈撑爆模型上下文。
-- **状态就绪反馈与长任务轮询**：`start_session` 会等待会话进入 `running` 或明确报错（含 `state.error` 原因）再返回；`inject_gadget` 搭配 `gadget_job_status(wait_seconds=60)` 可在一次调用内阻塞等待重打包完成并直接拿到 `session_id`。
+- **状态就绪反馈与长任务轮询**：`start_session` 会等待会话进入 `running` 或明确报错（含 `state.error` 原因）再返回；`inject_gadget` 搭配 `gadget_job_status(wait_seconds=60)` 可在一次调用内阻塞等待重打包与自动重试完成——仅当会话真正 `running` 才返回 `status=done` 与 `session_id`，否则返回 `status=error` 与具体失败原因。
 - **清晰的工具级错误**：后端 400/404/500 详情与参数校验错误通过 MCP `isError=true` 原样返回给模型，便于 AI 自我修正（兼容 `mcp` 1.x `FastMCP` 与 2.x `MCPServer`）。
 - **安全边界**：默认仅通过 stdio 本机通信；HTTP 模式默认只绑定 `127.0.0.1` 且**未内置身份鉴权**，切勿暴露到公网或不可信网络。`inject_gadget`（会卸载重装重签名包）与 `add_custom_hook`（Hook 任意 Java 方法）仅限授权测试使用。
 
@@ -176,19 +179,19 @@ python island/mcp_server.py --transport streamable-http --host 127.0.0.1 --port 
 | | `wireless_adb` | 无线调试 `connect` / `pair` / `tcpip` |
 | 应用与注入 | `list_packages` | 第三方包名列表，支持关键字过滤与条数上限 |
 | | `manage_permissions` | 权限状态查询、`grant` / `revoke` / 全授 / 全撤（免 Root） |
-| | `inject_gadget` | 非 Root 免 server 重打包注入（自动建 Gadget 会话） |
-| | `gadget_job_status` | Gadget 任务状态，支持阻塞等待至完成并返回 `session_id` |
-| 会话与规则 | `start_session` | 创建 Hook 会话（`am_attach`/`attach`/`spawn`，支持 `clear_data` 与预选模块）并等待就绪 |
+| | `inject_gadget` | 非 Root 免 server 重打包注入（独立随机端口，自动建会话并最多重试 3 次直至 `running`；可选 `gadget_port` 指定端口） |
+| | `gadget_job_status` | Gadget 任务状态，支持阻塞等待至完成（`done` 必对应 `running` 会话）并返回 `session_id` |
+| 会话与规则 | `start_session` | 创建 Hook 会话（`am_attach`/`attach`/`spawn`/`gadget`，支持 `clear_data`、预选模块与 `gadget_port`）并等待就绪 |
 | | `get_session` | 会话详情、统计与 T0 时间轴 markers |
 | | `list_sessions` | 最近会话概要列表 |
 | | `stop_session` | 停止会话并落盘取证数据 |
 | | `mark_agreed` | 标记隐私政策同意/重置 T0（同意前 vs 同意后切分） |
 | | `set_session_modules` | 运行时模块热开关（单个或批量） |
-| | `rules_config` | 查看或部分更新 R1~R4 合规规则阈值与等级 |
+| | `rules_config` | 查看或部分更新 R1~R5 合规规则阈值与等级 |
 | 屏幕交互 | `get_screen` | 实时截屏（返回图片 + 尺寸 + 可选坐标网格） |
 | | `tap_screen` | 按像素坐标模拟点击 |
 | | `press_key` | 模拟返回/Home/多任务等按键 |
-| 事件与 Hook | `query_events` | 多条件过滤 + 摘要/精简事件流 + 游标分页 |
+| 事件与 Hook | `query_events` | 多条件过滤 + 摘要/精简事件流（含权限状态 `perm_state`）+ 游标分页 |
 | | `get_event_detail` | 单条事件完整调用栈 + 取证截图图片返回 |
 | | `add_custom_hook` | 动态下发自定义 Java 方法 Hook（自动开启 custom 模块并持久化） |
 | 聚合与报告 | `summarize_compliance_issues` | 自动分页拉全会话事件并按规则+模块+操作聚合为问题清单（级别、次数、同意前/后分布、SDK 主体、参数样本、证据截图 URL、调用栈样本与整改建议），并给出可直接复述的 `summary_text` 结论；支持 `only_risk` / `module` / `agreed`（False=仅同意前、True=仅同意后）/ `max_issues` 过滤与截断 |
@@ -206,7 +209,27 @@ MCP Server 同时内置 4 个标准 MCP Prompts（`prompts/list` / `prompts/get`
 | `non_root_injection_guide` | 无参数 | 非 Root 真机选路与排障指引（jailed 拦截、Gadget 适用边界、国产 ROM 安装确认页处理、INTERNET 权限、409 并发互斥与重连说明） |
 
 > **WorkBuddy 等客户端怎么用**：若客户端聊天框提供 MCP Prompts 菜单，可直接选择模板填入参数；若没有展示 Prompt 入口，直接用自然语言调用工具也会按上述逻辑工作，例如对 AI 发送：
-> 「用 camilleland 按首启同意前收集专项流程，检测 serial 为 `306522a8` 的设备上的 `com.example.app`，最后给我聚合问题结论并导出 Word。」
+> 「用 camilleland 按首启同意前收集专项流程，检测 serial 为 `<设备序列号>` 的设备上的 `com.example.app`，最后给我聚合问题结论并导出 Word。」
+
+## 合规规则速查（R1 ~ R5）
+
+| 规则 | 默认等级 | 触发逻辑 | 配置项 |
+| --- | --- | --- | --- |
+| R1 同意前收集个人信息 | high | 隐私政策同意（T0）前发生非权限类敏感调用 | `enabled` / `level` |
+| R2 第三方 SDK 私自收集 | medium（同意前升为 high） | 调用栈归属为第三方 SDK 时命中 | `enabled` / `level` |
+| R3 同意前申请敏感权限 | medium | 同意前发生 `permission` 模块权限申请事件 | `enabled` / `level` |
+| R4 高频/超范围读取 | medium | 10s 滑窗内同接口累计 `count` 超阈值后阶梯消费配额触发（默认 `default: 3`、`clipboard: 10`） | `enabled` / `level` / `thresholds` |
+| R5 权限未授予/申请中读取 | medium | ① 实时权限快照 `perm_state == denied` 仍调用对应敏感接口；② 该权限组发起 `requestPermissions` 后 5s 窗口内 `perm_state != granted` 即读取（权限组映射：location/phone/camera/media，读取 `perm_state` 经 1.5s 缓存由 `PackageManager.checkPermission` 获取；应用列表等 AppOps 特殊权限无精确快照时返回 `unknown`，仅按窗口分支判定） | `enabled` / `level` |
+
+## 持续集成与待真机回归
+
+仓库配置了 GitHub Actions（`.github/workflows/ci.yml`）：Windows + Python 3.11 跑 4 套纯离线单测（不依赖真机，共 49 项），Ubuntu 跑 Vue 前端构建检查。
+
+以下涉及真机/设备交互的改动已具备离线单测覆盖，真机回归需设备可用时验证：
+
+1. **多 Gadget 并存不串包**：两个不同重签名测试包同时在后台存活时，各自监听独立随机端口；后重连其中一个包的 `launch_mode="gadget"` 会话只 attach 到该包进程。
+2. **加固/慢启动包自动重连**：冷启动连接超时或首次 RPC 失败时，自动停止失败会话并退避重试，`gadget_job_status` 的 `done` 与会话真实 `running` 一致，3 次全败时如实报 `error`。
+3. **R5 真机表现**：拒绝定位/相机权限后进入对应业务触发读取应报 R5；权限弹窗未点击前 5s 内抢跑读取命中 R5；点「允许」并授予后正常业务读取不误报 R5；Word/Excel 与 `summarize_compliance_issues` 均包含 R5 聚合与整改建议。
 
 ## 目录结构
 

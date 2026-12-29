@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import lzma
 import os
+import random
 import re
 import shutil
 import struct
@@ -45,6 +46,169 @@ def _log(job_id: str, msg: str):
         job = GADGET_JOBS.get(job_id)
         if job is not None:
             job["logs"].append({"ts": int(time.time() * 1000), "text": str(msg)})
+
+
+log_gadget_job = _log
+
+# Gadget 独立监听端口池（避开默认 27042 被多个后台 Gadget 抢占串包的问题）
+GADGET_PORT_RANGE = (20000, 55000)
+GADGET_PORTS_FILE = DATA_DIR / "gadget_ports.json"
+_recent_ports: set[int] = set()
+_recent_lock = threading.Lock()
+
+
+def list_device_listening_ports(serial: str | None) -> set[int]:
+    """读取设备 /proc/net/tcp 与 tcp6 中处于 LISTEN（st=0A）的本地端口集合。失败时返回空集。"""
+    ports: set[int] = set()
+    try:
+        raw = _run_adb(["shell", "cat", "/proc/net/tcp", "/proc/net/tcp6"], serial=serial, timeout=6).decode("utf-8", "ignore")
+    except Exception:
+        return ports
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and ":" in parts[1] and parts[3].upper() == "0A":
+            try:
+                p = int(parts[1].split(":", 1)[1], 16)
+                if 0 < p <= 65535:
+                    ports.add(p)
+            except ValueError:
+                continue
+    return ports
+
+
+def pick_free_gadget_port(serial: str | None, preferred: int | None = None, log=None) -> int:
+    """为 Gadget 挑选独立高位端口：显式 preferred 优先（校验未占用），否则随机避开设备已监听与近期已分配端口。"""
+    log = log or (lambda _m: None)
+    listening = list_device_listening_ports(serial)
+    if preferred:
+        p = int(preferred)
+        if not (1024 <= p <= 65535):
+            raise ValueError(f"无效的 Gadget 端口 {p}（允许范围 1024~65535）")
+        if p in listening:
+            raise RuntimeError(f"指定的 Gadget 端口 {p} 已被设备上其他进程监听，请更换端口或留空自动分配")
+        with _recent_lock:
+            _recent_ports.add(p)
+        log(f"使用指定 Gadget 监听端口：{p}")
+        return p
+
+    rng = random.SystemRandom()
+    lo, hi = GADGET_PORT_RANGE
+    for _ in range(80):
+        p = rng.randint(lo, hi)
+        with _recent_lock:
+            if p in listening or p in _recent_ports:
+                continue
+            _recent_ports.add(p)
+            log(f"自动分配独立 Gadget 监听端口：{p}（已避开设备已监听端口与 27042 默认冲突）")
+            return p
+    # 极端兜底：顺序扫描可用端口
+    for p in range(lo, hi + 1):
+        with _recent_lock:
+            if p not in listening and p not in _recent_ports:
+                _recent_ports.add(p)
+                return p
+    raise RuntimeError(f"端口池 {lo}~{hi} 已无可用端口可供 Gadget 监听")
+
+
+def _load_gadget_port_map() -> dict:
+    try:
+        if GADGET_PORTS_FILE.is_file():
+            data = json.loads(GADGET_PORTS_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def remember_gadget_port(serial: str | None, package: str, port: int) -> None:
+    """记录包名+设备最近一次使用的 Gadget 端口，供后续 start_session(launch_mode='gadget') 不传端口时自动找回。"""
+    if not package or not port:
+        return
+    try:
+        with _recent_lock:
+            data = _load_gadget_port_map()
+            data[f"{serial or ''}|{package}"] = int(port)
+            GADGET_PORTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = GADGET_PORTS_FILE.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(GADGET_PORTS_FILE)
+    except Exception:
+        pass
+
+
+def recall_gadget_port(serial: str | None, package: str) -> int:
+    try:
+        with _recent_lock:
+            data = _load_gadget_port_map()
+            val = int(data.get(f"{serial or ''}|{package}") or 0)
+            return val if 1024 <= val <= 65535 else 0
+    except Exception:
+        return 0
+
+
+def connect_gadget_session_with_retry(
+    create_session_fn,
+    package: str,
+    base_options: dict,
+    max_attempts: int = 3,
+    ready_timeout_s: float = 45.0,
+    backoff_s: float = 3.0,
+    poll_interval_s: float = 0.5,
+    log=None,
+    sleep_fn=time.sleep,
+    clock=time.monotonic,
+) -> tuple[str, dict]:
+    """创建 Gadget Hook 会话并等待其真正进入 running；失败/超时停止该会话并退避重试，最多 max_attempts 次。
+
+    仅在会话 status=running 时返回 (session_id, state)；全部失败抛出 RuntimeError，杜绝「job done 但 session error」假完成。
+    """
+    log = log or (lambda _m: None)
+    last_err = "未执行连接"
+    max_attempts = max(1, int(max_attempts))
+    for attempt in range(1, max_attempts + 1):
+        opts = dict(base_options)
+        log(f"第 {attempt}/{max_attempts} 次创建 Gadget Hook 会话并连接 ...")
+        sess = None
+        try:
+            sess = create_session_fn(package, mode="frida", options=opts)
+            deadline = clock() + max(0.1, float(ready_timeout_s))
+            st = sess.get_state() or {}
+            while True:
+                st = sess.get_state() or {}
+                status = st.get("status")
+                if status == "running":
+                    log(f"Gadget 会话已进入 running（session_id={sess.session_id}，第 {attempt} 次尝试成功）")
+                    return sess.session_id, st
+                if status in ("error", "stopped"):
+                    last_err = st.get("error") or f"会话状态变为 {status}"
+                    break
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    last_err = f"{ready_timeout_s:.0f}s 内会话仍为 {status}（未完成加载）"
+                    break
+                sleep_fn(min(float(poll_interval_s), max(0.01, remaining)))
+        except Exception as e:
+            last_err = str(e) or type(e).__name__
+        finally:
+            if sess is not None:
+                try:
+                    # 确认未返回 running 时才停止；若已 running 直接返回不会走到这里
+                    st_now = sess.get_state() or {}
+                    if st_now.get("status") != "running":
+                        sess.stop()
+                except Exception:
+                    pass
+
+        if attempt < max_attempts:
+            log(f"第 {attempt} 次连接未成功：{str(last_err)[:200]}；{backoff_s}s 后重试（含旧连接/端口映射清理）")
+            sleep_fn(float(backoff_s))
+        else:
+            log(f"第 {attempt} 次连接仍未成功：{str(last_err)[:200]}")
+
+    raise RuntimeError(
+        f"Gadget 会话自动连接 {max_attempts} 次均未进入 running，最后原因：{last_err}。"
+        "请确认手机端测试包未被闪退拦截（可用 get_screen 查看），或稍后手动 start_session(launch_mode='gadget') 重连"
+    )
 
 
 def get_job(job_id: str) -> dict | None:
@@ -826,6 +990,7 @@ def build_and_install_gadget(
     uninstall_first: bool = True,
     grant_runtime_permissions: bool = False,
     custom_inject_class: str | None = None,
+    gadget_port: int = 0,
 ) -> dict:
     """同步执行完整 Gadget 构建与安装流程，返回注入参数与输出 APK 信息。"""
     import frida
@@ -922,7 +1087,10 @@ def build_and_install_gadget(
     mode = inject_load_library_into_smali(smali_file)
     _log(job_id, f"已在 {chosen_cls} 注入 System.loadLibrary(\"frida-gadget\")（方式：{mode}）")
 
-    # 4. 放置 libfrida-gadget.so 与配置文件
+    # 4. 放置 libfrida-gadget.so 与配置文件（独立随机高位端口，避免多个 Gadget 包抢 27042 串包）
+    chosen_port = pick_free_gadget_port(
+        serial, preferred=int(gadget_port or 0) or None, log=lambda m: _log(job_id, m)
+    )
     lib_dir = decomp_dir / "lib" / abi
     lib_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(gadget_so, lib_dir / "libfrida-gadget.so")
@@ -930,7 +1098,7 @@ def build_and_install_gadget(
         "interaction": {
             "type": "listen",
             "address": "127.0.0.1",
-            "port": 27042,
+            "port": chosen_port,
             "on_load": "wait" if on_load_wait else "resume",
         }
     }
@@ -939,7 +1107,7 @@ def build_and_install_gadget(
         ensure_extract_native_libs(decomp_dir)
         if ensure_internet_permission(decomp_dir):
             _log(job_id, "已自动为测试包补充 android.permission.INTERNET 权限（确保 Gadget 可监听本地端口）")
-    _log(job_id, f"已写入原生库与配置（on_load={'wait 阻塞等连接' if on_load_wait else 'resume 直接运行'}，监听 127.0.0.1:27042）")
+    _log(job_id, f"已写入原生库与配置（on_load={'wait 阻塞等连接' if on_load_wait else 'resume 直接运行'}，监听 127.0.0.1:{chosen_port}）")
 
     # 5. 回编译
     rebuilt = work_dir / "rebuilt_unsigned.apk"
@@ -1001,6 +1169,7 @@ def build_and_install_gadget(
         installed = True
 
     cost = round(time.time() - t0, 1)
+    remember_gadget_port(serial, pkg_name, chosen_port)
     _log(job_id, f"全流程耗时 {cost}s 完成" + ("，准备连接 Gadget ..." if installed else "（未自动安装，可手动 adb install）"))
     return {
         "package": pkg_name,
@@ -1008,6 +1177,7 @@ def build_and_install_gadget(
         "serial": serial,
         "injected_class": chosen_cls,
         "gadget_version": local_ver,
+        "gadget_port": chosen_port,
         "on_load_wait": on_load_wait,
         "installed": installed,
         "signed_apk": str(signed),
@@ -1034,7 +1204,7 @@ def submit_gadget_job(params: dict, on_built=None) -> str:
             "result": None,
             "error": "",
             "session_id": "",
-            "params_summary": {"serial": serial_key},
+            "params_summary": {"serial": serial_key, "gadget_port": int(params.get("gadget_port") or 0)},
             "created_at": int(time.time() * 1000),
         }
 
@@ -1050,6 +1220,7 @@ def submit_gadget_job(params: dict, on_built=None) -> str:
                 uninstall_first=bool(params.get("uninstall_first", True)),
                 grant_runtime_permissions=bool(params.get("grant_runtime_permissions", False)),
                 custom_inject_class=params.get("custom_inject_class") or None,
+                gadget_port=int(params.get("gadget_port") or 0),
             )
             with _JOBS_LOCK:
                 GADGET_JOBS[job_id]["result"] = result

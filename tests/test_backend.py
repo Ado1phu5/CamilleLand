@@ -113,6 +113,126 @@ class TestRuleEngine(unittest.TestCase):
         ev = {"module": "system", "action": "x", "is_third_party": False}
         self.assertNotIn("R1", self.ids(self.engine.evaluate(ev, False)))
 
+    @staticmethod
+    def _r5_ev(module="location", perm_state="denied", ts_ms=10000, action="getLastKnownLocation"):
+        return {
+            "module": module, "action": action, "messages": "敏感读取",
+            "subject": "APP本身", "is_third_party": False,
+            "perm_state": perm_state, "ts_ms": ts_ms,
+        }
+
+    def test_r5_denied_hits_and_granted_skips(self):
+        for mod in ("location", "phone", "camera", "media", "app"):
+            ev = self._r5_ev(module=mod, perm_state="denied")
+            hits = [h for h in self.engine.evaluate(ev, True) if h["rule_id"] == "R5"]
+            self.assertEqual(len(hits), 1, f"{mod} denied 应命中 R5")
+            self.assertEqual(hits[0]["level"], "medium")
+            self.assertIn("denied", hits[0]["reason"])
+            # granted / 同意与否不影响 granted 分支不命中
+            granted_hits = [h for h in self.engine.evaluate(self._r5_ev(module=mod, perm_state="granted"), False) if h["rule_id"] == "R5"]
+            self.assertEqual(granted_hits, [], f"{mod} granted 不应命中 R5")
+
+    def test_r5_permission_window_branches_and_disable(self):
+        req = {
+            "module": "permission", "action": "requestPermissions",
+            "arg": "android.permission.ACCESS_FINE_LOCATION", "messages": "申请定位权限",
+            "subject": "APP本身", "is_third_party": False, "ts_ms": 100000,
+        }
+        self.engine.evaluate(req, True)
+        # 申请后 2s 未确认授予(unknown)即读取 -> 命中
+        in_win = [h for h in self.engine.evaluate(self._r5_ev("location", "unknown", ts_ms=102000), True) if h["rule_id"] == "R5"]
+        self.assertEqual(len(in_win), 1)
+        self.assertIn("2000ms", in_win[0]["reason"])
+        # 5s 窗口外(6s 后) unknown 状态不按时序分支命中
+        out_win = [h for h in self.engine.evaluate(self._r5_ev("location", "unknown", ts_ms=106000), True) if h["rule_id"] == "R5"]
+        self.assertEqual(out_win, [])
+        # 其他权限组（camera）不受 location 申请影响
+        other_grp = [h for h in self.engine.evaluate(self._r5_ev("camera", "unknown", ts_ms=101000), True) if h["rule_id"] == "R5"]
+        self.assertEqual(other_grp, [])
+        # 窗口内但已授予(granted)不命中
+        granted_in_win = [h for h in self.engine.evaluate(self._r5_ev("location", "granted", ts_ms=101500), True) if h["rule_id"] == "R5"]
+        self.assertEqual(granted_in_win, [])
+
+        # 旧配置不含 R5 时自动合并默认开启；显式禁用后 denied 也不再命中
+        merged = RuleEngine(config={"R1": {"enabled": False}}).get_config()
+        self.assertTrue(merged["R5"]["enabled"])
+        self.engine.update_config({"R5": {"enabled": False}})
+        self.assertNotIn("R5", self.ids(self.engine.evaluate(self._r5_ev("location", "denied"), True)))
+
+
+class TestR5StorageMigrationAndReport(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="island_r5_"))
+        self.exported = []
+
+    def tearDown(self):
+        for p in self.exported:
+            Path(p).unlink(missing_ok=True)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_legacy_db_migrates_perm_state_and_r5_reports(self):
+        import sqlite3
+        db_file = self.tmp / "legacy.db"
+        conn = sqlite3.connect(str(db_file))
+        conn.executescript(
+            """
+            CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY, package TEXT, device_serial TEXT,
+                mode TEXT DEFAULT 'frida', status TEXT DEFAULT 'starting', agreed INTEGER DEFAULT 0,
+                t0_ts_ms INTEGER, options_json TEXT, error TEXT DEFAULT '', created_at INTEGER, updated_at INTEGER
+            );
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, ts_ms INTEGER, module TEXT,
+                action TEXT, messages TEXT, arg TEXT, stacks TEXT, count INTEGER, subject TEXT,
+                is_third_party INTEGER, verdict_level TEXT, rules_json TEXT, agreed INTEGER, screenshot TEXT
+            );
+            INSERT INTO events (session_id, ts_ms, module, action, count, verdict_level, rules_json)
+            VALUES ('old-sid', 1, 'system', 'legacy', 1, 'none', '[]');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        storage = Storage(db_path=db_file)
+        try:
+            cols = {r[1] for r in storage._conn.execute("PRAGMA table_info(events)").fetchall()}
+            self.assertIn("perm_state", cols)
+            old_rows = storage.list_events("old-sid")
+            self.assertEqual(len(old_rows), 1)
+            self.assertEqual(old_rows[0].get("perm_state") or "", "")
+
+            sid = "r5-report-test"
+            storage.create_session(sid, "com.example.r5", "SERIAL_X", {}, mode="demo")
+            storage.update_session(sid, status="stopped", agreed=True, t0_ts_ms=9990)
+            storage.insert_event(sid, {
+                "ts_ms": 10000, "module": "location", "action": "getLastKnownLocation",
+                "messages": "未授予定位权限仍读取位置", "arg": "denied", "stacks": " at com.example.r5.Main.onCreate(Main.java:10)",
+                "count": 1, "subject": "APP本身", "is_third_party": False, "verdict_level": "medium",
+                "rules": [{"rule_id": "R5", "name": "权限未授予/申请中读取", "level": "medium", "reason": "location 权限当前处于未授予(denied)"}],
+                "agreed": True, "screenshot": None, "perm_state": "denied",
+            })
+            evs = storage.list_events(sid)
+            self.assertEqual(evs[0]["perm_state"], "denied")
+            self.assertEqual(evs[0]["rules"][0]["rule_id"], "R5")
+
+            xlsx = export_excel(sid, storage, SdkMatcher())
+            docx_p = export_word(sid, storage)
+            self.exported.extend([xlsx, docx_p])
+
+            from openpyxl import load_workbook
+            wb = load_workbook(str(xlsx))
+            ws = wb["合规问题汇总"]
+            cell_text = "\n".join(str(c.value or "") for row in ws.iter_rows() for c in row)
+            self.assertIn("权限未授予/申请中读取", cell_text)
+
+            import docx
+            doc = docx.Document(str(docx_p))
+            doc_text = "\n".join([p.text for p in doc.paragraphs] + [c.text for t in doc.tables for row in t.rows for c in row.cells])
+            self.assertIn("权限未授予/申请中读取", doc_text)
+        finally:
+            storage.close()
+            shutil.rmtree(DATA_DIR / "evidence" / "r5-report-test", ignore_errors=True)
+
 
 class TestStorageAndEvidence(unittest.TestCase):
     def setUp(self):

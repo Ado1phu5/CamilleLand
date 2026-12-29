@@ -146,7 +146,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick))
         </p>
         <ul class="welcome-features">
           <li><span class="f-dot cyan"></span>12 大 Hook 模块热开关 + 自定义 Java 方法动态插桩</li>
-          <li><span class="f-dot purple"></span>第三方 SDK 堆栈归因 + R1~R4 规则自动判定</li>
+          <li><span class="f-dot purple"></span>第三方 SDK 堆栈归因 + R1~R5 规则自动判定</li>
           <li><span class="f-dot green"></span>屏幕快照证据留存 + 一键导出 Excel / Word 报告</li>
         </ul>
         <button class="btn btn-start demo-main-btn" :disabled="store.starting" @click="startDemoSession">

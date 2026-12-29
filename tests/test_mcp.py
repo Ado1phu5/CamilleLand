@@ -455,5 +455,45 @@ class TestMCPServer(unittest.TestCase):
             self.assertIn(kw, t4)
 
 
+    def test_13_gadget_port_perm_state_and_r5_reasons(self):
+        # inject_gadget 透传 gadget_port
+        posted = {}
+        self.backend.on("POST", "/api/gadget/inject", lambda req, body, params: posted.update(body) or {"job_id": "jport"})
+        out = tool_json(run_tool(self.srv, "inject_gadget", {"package": "com.demo.app", "gadget_port": 34567}))
+        self.assertEqual(out["job_id"], "jport")
+        self.assertEqual(posted["gadget_port"], 34567)
+
+        # start_session 透传 gadget_port 与 rules_config R5
+        created = {}
+        self.backend.on("POST", "/api/sessions", lambda req, body, params: created.update(body) or {"session_id": "sg1", "state": {"status": "running"}})
+        self.backend.on("GET", "/api/sessions/sg1", lambda req, body, params: {"state": {"status": "running"}})
+        tool_json(run_tool(self.srv, "start_session", {"package": "com.demo.app", "launch_mode": "gadget", "gadget_port": 34567}))
+        self.assertEqual(created["options"]["gadget_port"], 34567)
+
+        # query_events 的 _compact_event 非空时带 perm_state
+        self.backend.on("GET", "/api/sessions/sg1/events", lambda req, body, params: {
+            "events": [{"id": 1, "module": "location", "action": "getLastKnownLocation", "verdict_level": "medium",
+                        "perm_state": "denied", "rules": [{"rule_id": "R5", "level": "medium"}]}], "markers": []
+        })
+        q = tool_json(run_tool(self.srv, "query_events", {"session_id": "sg1"}))
+        self.assertEqual(q["events"][0]["perm_state"], "denied")
+
+        # summarize_compliance_issues 透出 R5 reason 与 perm_states
+        self._mock_session_and_events("sg1", [
+            {"id": 1, "ts_ms": 100, "module": "location", "action": "getLastKnownLocation", "messages": "读取位置",
+             "verdict_level": "medium", "agreed": True, "count": 1, "subject": "APP本身", "perm_state": "denied",
+             "rules": [{"rule_id": "R5", "name": "权限未授予/申请中读取", "level": "medium", "reason": "location 权限 denied"}]},
+        ])
+        s = tool_json(run_tool(self.srv, "summarize_compliance_issues", {"session_id": "sg1", "only_risk": True}))
+        self.assertEqual(s["issues"][0]["rule_ids"][0], "R5")
+        self.assertIn("denied", "".join(s["issues"][0]["rule_reasons"]))
+        self.assertEqual(s["issues"][0]["perm_states"], ["denied"])
+
+        # rules_config 描述含 R5
+        tools = asyncio.run(self.srv.list_tools())
+        rc = [t for t in tools if t.name == "rules_config"][0]
+        self.assertIn("R5", rc.description)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

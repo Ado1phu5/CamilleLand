@@ -204,6 +204,8 @@ def _compact_event(ev: dict, include_stack: bool, msg_chars: int) -> dict:
         "count": ev.get("count", 1),
         "screenshot": ev.get("screenshot") or "",
     }
+    if ev.get("perm_state"):
+        d["perm_state"] = ev.get("perm_state")
     if include_stack:
         d["stacks"] = ev.get("stacks") or ""
     else:
@@ -364,9 +366,9 @@ def build_server(client: IslandClient | None = None) -> Any:
 
     @tool(
         "inject_gadget",
-        "【高危副作用：会卸载并重装重签名 APK】非 Root 免 frida-server 注入：自动拉取设备 APK（或读取指定本地 APK 路径）→ apktool 反编译 → 注入 libfrida-gadget.so → 重签名安装 → 后台自动创建 Gadget Hook 会话。"
-        "返回 job_id，随后用 gadget_job_status(job_id, wait_seconds=60) 轮询直至 status=done 并拿到 session_id。"
-        "仅支持包名（不支持纯数字 PID）。加固壳/强签名校验 App 重打包后可能闪退。",
+        "【高危副作用：会卸载并重装重签名 APK】非 Root 免 frida-server 注入：自动拉取设备 APK（或读取指定本地 APK 路径）→ apktool 反编译 → 注入 libfrida-gadget.so（默认独立随机高位端口 20000~55000，避免多个 Gadget 抢 27042 串包）→ 重签名安装 → 后台自动创建 Gadget Hook 会话（未进入 running 会自动清理并重试最多 3 次）。"
+        "返回 job_id，随后用 gadget_job_status(job_id, wait_seconds=60) 轮询：仅当会话真正 running 才会 status=done 并返回 session_id，3 次全失败则 status=error（不再假 done）。"
+        "仅支持包名（不支持纯数字 PID）。加固壳/强签名校验 App 重打包后可能闪退。gadget_port 可显式指定监听端口（一般留空自动分配）。",
     )
     def inject_gadget(
         serial: str = "",
@@ -377,6 +379,7 @@ def build_server(client: IslandClient | None = None) -> Any:
         uninstall_first: bool = True,
         grant_runtime_permissions: bool = False,
         custom_inject_class: str = "",
+        gadget_port: int = 0,
     ) -> Any:
         if not package and not apk_path:
             raise ValueError("package 与 apk_path 至少提供一个")
@@ -389,6 +392,7 @@ def build_server(client: IslandClient | None = None) -> Any:
             "uninstall_first": uninstall_first,
             "grant_runtime_permissions": grant_runtime_permissions,
             "custom_inject_class": custom_inject_class or None,
+            "gadget_port": int(gadget_port or 0),
         }
         return client.post("/api/gadget/inject", body, timeout=60.0)
 
@@ -416,6 +420,7 @@ def build_server(client: IslandClient | None = None) -> Any:
         "创建真实 Frida Hook 会话（会自动停止已有的运行中真实会话）。"
         f"launch_mode: am_attach（默认推荐：force-stop 冷启动 + 轮询 PID 快速 attach）/ attach（附加已运行进程）/ spawn（Frida 原生 spawn，部分大型 App 会超时）。"
         f"package 支持包名或纯数字 PID（PID 强制 attach）。use_modules 传模块名列表（见 get_health 的 modules，默认全部 12 个）。"
+        f"launch_mode='gadget' 时自动按设备+包名找回上次 Gadget 监听端口，也可传 gadget_port 显式指定（留空默认 27042）。"
         "clear_data=true 会先 pm clear 清空应用数据，专门用于复现『首次启动同意隐私政策前』行为。"
         "调用后会等待会话进入 running 或明确报错再返回。",
     )
@@ -428,6 +433,7 @@ def build_server(client: IslandClient | None = None) -> Any:
         evidence_delay_ms: int = 800,
         enable_tracerpid_bypass: bool = False,
         wait_ready_seconds: float = 12.0,
+        gadget_port: int = 0,
     ) -> dict:
         if not package or not str(package).strip():
             raise ValueError("package 不能为空")
@@ -441,6 +447,8 @@ def build_server(client: IslandClient | None = None) -> Any:
         }
         if device_serial:
             opts["device_serial"] = device_serial
+        if gadget_port and int(gadget_port) > 0:
+            opts["gadget_port"] = int(gadget_port)
         if use_modules:
             bad = [m for m in use_modules if m not in MODULES]
             if bad:
@@ -520,8 +528,8 @@ def build_server(client: IslandClient | None = None) -> Any:
 
     @tool(
         "rules_config",
-        "查看（updates 留空）或更新合规判定规则配置（R1 同意前收集、R2 第三方 SDK 私自收集、R3 同意前敏感权限、R4 高频超范围读取）。"
-        "示例更新：updates={'R4': {'enabled': True, 'level': 'high', 'thresholds': {'default': 5}}}，支持部分字段合并。",
+        "查看（updates 留空）或更新合规判定规则配置（R1 同意前收集、R2 第三方 SDK 私自收集、R3 同意前敏感权限、R4 高频超范围读取、R5 权限未授予/申请窗口期内读取）。"
+        "示例更新：updates={'R4': {'enabled': True, 'level': 'high', 'thresholds': {'default': 5}}}，支持部分字段合并；R5 传 {'enabled': False} 可临时关闭。",
     )
     def rules_config(updates: Optional[dict[str, Any]] = None) -> Any:
         if updates is None:
@@ -810,6 +818,8 @@ def build_server(client: IslandClient | None = None) -> Any:
                     "post_consent_count": 0,
                     "subjects": {},
                     "sdk_related": False,
+                    "rule_reasons": [],
+                    "perm_states": [],
                     "sample_args": [],
                     "screenshots": [],
                     "sample_stack": "",
@@ -820,6 +830,12 @@ def build_server(client: IslandClient | None = None) -> Any:
                 rid = str(entry.get("rule_id") or "")
                 if rid and rid not in g["rule_ids"]:
                     g["rule_ids"].append(rid)
+                reason = str(entry.get("reason") or "").strip()
+                if reason and reason not in g["rule_reasons"] and len(g["rule_reasons"]) < 3:
+                    g["rule_reasons"].append(reason)
+            ps = str(ev.get("perm_state") or "").strip()
+            if ps and ps not in g["perm_states"] and len(g["perm_states"]) < 4:
+                g["perm_states"].append(ps)
             ev_lv = ev.get("verdict_level") or "none"
             if level_rank.get(ev_lv, 3) < level_rank.get(g["level"], 3):
                 g["level"] = ev_lv
@@ -881,6 +897,8 @@ def build_server(client: IslandClient | None = None) -> Any:
                     for s, c in sorted(g["subjects"].items(), key=lambda kv: -kv[1])[:3]
                 ],
                 "sdk_related": g["sdk_related"],
+                "rule_reasons": g["rule_reasons"],
+                "perm_states": g["perm_states"],
                 "sample_args": g["sample_args"],
                 "evidence_screenshots": g["screenshots"],
                 "evidence_urls": [f"{client.base_url}/api/evidence/{fn}" for fn in g["screenshots"]],
@@ -1038,6 +1056,7 @@ def build_server(client: IslandClient | None = None) -> Any:
 - 在 `get_screen` 中定位「不允许 / 拒绝 / 暂不」按钮坐标，调用 `tap_screen(x=..., y=..., serial="{serial}")` 点击拒绝（若弹「不再询问」先不勾选）。
 - 继续浏览页面并静置约 15~30 秒，然后调用：
   - `query_events(session_id=..., only_risk=False, limit=100)` 检查拒绝时间点之后是否仍反复调用被拒绝的敏感接口（如定位、通讯录、剪贴板）。
+  - 开启 R5 时，权限处于 `denied` 状态的敏感读取（事件 `perm_state="denied"`）会自动命中 R5 风险，可直接用 `only_risk=True` 拉取；另可留意权限申请弹窗未返回前 5 秒内抢跑读取的时序违规。
   - 可对比 `manage_permissions(serial="{serial}", package="{package}", action="status")` 确认权限确实处于 denied 状态。
 
 ## 4. 阶段 C：授权后对照测试（超范围/高频收集）
@@ -1067,9 +1086,10 @@ def build_server(client: IslandClient | None = None) -> Any:
 - 再对比手动触发具体业务（如点击搜索、地图页）前后的调用差异，区分正常业务调用。
 
 ## 3. 规则阈值核查与 SDK 维度过滤
-- 调用 `rules_config()`（updates 留空）查看当前 R1~R4 配置：
+- 调用 `rules_config()`（updates 留空）查看当前 R1~R5 配置：
   - R2「第三方SDK私自收集」默认 medium（同意前命中 R2 会升为 high）。
   - R4「高频/超范围读取」默认 `thresholds` 如 `{{"default": 3, "clipboard": 10}}`（10 秒窗口内累计 count 超阈值触发）。
+  - R5「权限未授予/申请中读取」默认 medium：对应权限状态为 `denied` 仍调用敏感接口，或 `requestPermissions` 发起后 5 秒窗口内未确认授予即抢跑读取时命中（依据事件 `perm_state` 与权限申请时间窗判定）。
 - 如需做高频敏感度测试，可临时调用 `rules_config(updates={{"R4": {{"enabled": True, "level": "high", "thresholds": {{"default": 2}}}}}})` 后复测；**测试结束前必须调用 `rules_config(updates=<原始配置>)` 恢复原阈值与等级**，并在报告中注明测试期阈值调整。
 - 用 `query_events(session_id=..., subject="<SDK名或关键字>", only_risk=False, limit=100)` 按 `subject` 过滤特定 SDK；结合 `is_third_party=True` 与 `subject != "APP本身"` 筛选第三方行为。`subject` 是宽泛子串匹配，注意核对完整堆栈包名前缀确认归属。
 
@@ -1109,9 +1129,12 @@ def build_server(client: IslandClient | None = None) -> Any:
 - 出现确认页时：调用 `get_screen(serial="<序列号>", grid=True)` 查看屏幕文字与按钮位置，用 `tap_screen(x=..., y=..., serial="<序列号>")` 点击「仍然安装 / 继续安装 / 完成」。若按钮需要人脸识别/锁屏密码或脚本多次点击无效，**请人工在手机上点击确认**。
 - 若手机完全禁止 USB 安装或人工也无法安装，则改用系统自带包/可卸载预装渠道，或换用 `manage_permissions` 做无 Hook 权限测试。
 
-## 4. Gadget 重连与任务栈清理
-- `inject_gadget` 安装完成后，或后续重新调用 `start_session(package=..., device_serial="<序列号>", launch_mode="gadget")` 时：后端在 Gadget 重连前会自动执行 force-stop、同步等待进程退出并清理残留任务栈（避免冷启动恢复到非首页旧 Activity 或旧 socket 占用）。
-- 若偶发 Gadget 连接超时或 `status` 未变 running：先调用 `stop_session(session_id=...)` 清理旧会话，稍候重试 `start_session(package=..., device_serial=..., launch_mode="gadget", wait_ready_seconds=30)`；仍失败则检查 `get_screen` 看 App 是否闪退在启动页/签名校验页。
+## 4. Gadget 独立端口、自动重连与任务栈清理
+- **独立随机端口**：每次 `inject_gadget` 构建默认写入独立随机高位端口（20000~55000，可通过 `gadget_port` 指定），避免多个测试包后台并存时都监听 27042 导致 `adb forward` 连到别的 App 的 Gadget。
+- **自动重试与真实完成状态**：`inject_gadget` 安装后自动建会话若失败/超时/未进入 running，会停止该失败会话并退避重试，最多 3 次；仅当会话真正 `running` 任务才置 `done`，3 次全失败则任务 `status=error`。
+- **端口记忆**：后端会按「设备+包名」记忆最近一次 Gadget 端口，后续直接 `start_session(package=..., device_serial="<序列号>", launch_mode="gadget")` 不传 `gadget_port` 也会自动找回（也可显式传 `gadget_port`）。
+- 重连前会自动执行 force-stop、同步等待进程退出并清理残留任务栈（避免冷启动恢复到非首页旧 Activity 或旧 socket 占用）。
+- 若手动重连仍偶发超时或 `status` 未变 running：先调用 `stop_session(session_id=...)` 清理旧会话，稍候重试 `start_session(package=..., device_serial=..., launch_mode="gadget", wait_ready_seconds=30)`；仍失败则检查 `get_screen` 看 App 是否闪退在启动页/签名校验页。
 
 ## 5. 只想测权限授予/拒绝时：无需 Hook 注入
 - 若测试目标只是「权限弹窗授予/拒绝后 App 的界面表现、是否崩溃或阻断核心功能」，完全不需要 Gadget 重打包或 Frida：

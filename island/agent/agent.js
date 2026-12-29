@@ -156,6 +156,45 @@ function safeSend(obj) {
     }
 }
 
+// R5 权限授予状态实时快照（1.5s 本地缓存，避免高频事件重复 binder 查询）
+var g_permStateCache = {};
+function getModulePermState(moduleName) {
+    var permMap = {
+        'location': ['android.permission.ACCESS_FINE_LOCATION', 'android.permission.ACCESS_COARSE_LOCATION'],
+        'phone': ['android.permission.READ_PHONE_STATE'],
+        'camera': ['android.permission.CAMERA'],
+        'media': ['android.permission.RECORD_AUDIO']
+    };
+    var perms = permMap[moduleName];
+    if (!perms) return 'unknown';
+    var nowMs = (new Date()).getTime();
+    var cached = g_permStateCache[moduleName];
+    if (cached && (nowMs - cached.ts) < 1500) {
+        return cached.state;
+    }
+    var state = 'unknown';
+    try {
+        Java.perform(function () {
+            var AT = Java.use('android.app.ActivityThread');
+            var ctx = AT.currentApplication();
+            if (!ctx) return;
+            var pm = ctx.getPackageManager();
+            var anyGranted = false;
+            for (var i = 0; i < perms.length; i++) {
+                if (pm.checkPermission(perms[i], ctx.getPackageName()) === 0) {
+                    anyGranted = true;
+                    break;
+                }
+            }
+            state = anyGranted ? 'granted' : 'denied';
+        });
+    } catch (e) {
+        state = 'unknown';
+    }
+    g_permStateCache[moduleName] = { state: state, ts: nowMs };
+    return state;
+}
+
 // 告警发送：200ms 合并窗口（首条立即 send(count=1)，窗口内累加，到期若有累积再发一条 count=N）
 function alertSend(moduleName, action, messages, arg) {
     try {
@@ -176,12 +215,14 @@ function alertSend(moduleName, action, messages, arg) {
         if (typeof stacks !== 'string') stacks = '';
         if (typeof msgVal !== 'string') msgVal = String(msgVal || '');
         if (typeof argVal !== 'string') argVal = String(argVal || '无参数');
+        var permState = getModulePermState(moduleName);
         var payload = {
             module: moduleName,
             action: action,
             messages: msgVal,
             arg: argVal,
-            stacks: stacks
+            stacks: stacks,
+            perm_state: permState
         };
         safeSend({
             'type': 'notice',
@@ -192,6 +233,7 @@ function alertSend(moduleName, action, messages, arg) {
             'messages': payload.messages,
             'arg': payload.arg,
             'stacks': payload.stacks,
+            'perm_state': payload.perm_state,
             'count': 1
         });
         entry = {
@@ -210,6 +252,7 @@ function alertSend(moduleName, action, messages, arg) {
                         'messages': cur.payload.messages,
                         'arg': cur.payload.arg,
                         'stacks': cur.payload.stacks,
+                        'perm_state': cur.payload.perm_state || 'unknown',
                         'count': cur.count
                     });
                 }

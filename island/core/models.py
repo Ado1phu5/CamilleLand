@@ -31,6 +31,7 @@ RULES_META = [
     {"rule_id": "R2", "name": "第三方SDK私自收集", "default_level": "medium"},
     {"rule_id": "R3", "name": "同意前申请敏感权限", "default_level": "medium"},
     {"rule_id": "R4", "name": "高频/超范围读取", "default_level": "medium"},
+    {"rule_id": "R5", "name": "权限未授予/申请中读取", "default_level": "medium"},
 ]
 
 LEVEL_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3}

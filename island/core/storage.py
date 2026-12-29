@@ -51,7 +51,8 @@ class Storage:
                 verdict_level TEXT,
                 rules_json TEXT,
                 agreed INTEGER,
-                screenshot TEXT
+                screenshot TEXT,
+                perm_state TEXT DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_events_sid_id ON events(session_id, id);
             CREATE TABLE IF NOT EXISTS markers (
@@ -74,6 +75,10 @@ class Storage:
             );
             """
         )
+        # 平滑迁移：旧库 events 表若无 perm_state 列则自动补齐
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(events)").fetchall()}
+        if "perm_state" not in cols:
+            self._conn.execute("ALTER TABLE events ADD COLUMN perm_state TEXT NOT NULL DEFAULT ''")
         self._conn.commit()
 
     def close(self) -> None:
@@ -143,8 +148,8 @@ class Storage:
         with self._lock:
             cur = self._conn.execute(
                 """INSERT INTO events
-                (session_id, ts_ms, module, action, messages, arg, stacks, count, subject, is_third_party, verdict_level, rules_json, agreed, screenshot)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (session_id, ts_ms, module, action, messages, arg, stacks, count, subject, is_third_party, verdict_level, rules_json, agreed, screenshot, perm_state)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id,
                     int(ev.get("ts_ms") or now_ms()),
@@ -160,6 +165,7 @@ class Storage:
                     json.dumps(rules, ensure_ascii=False),
                     1 if ev.get("agreed") else 0,
                     ev.get("screenshot") or None,
+                    ev.get("perm_state") or "",
                 ),
             )
             self._conn.commit()

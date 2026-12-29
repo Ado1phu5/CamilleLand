@@ -273,6 +273,7 @@ class BaseSession:
             "subject": ident.get("subject", "APP本身"),
             "is_third_party": bool(ident.get("is_third_party")),
             "agreed": agreed,
+            "perm_state": str(data.get("perm_state") or ""),
         }
         rules = self.rule_engine.evaluate(ev, agreed)
         ev["rules"] = rules
@@ -655,9 +656,15 @@ class HookSession(BaseSession):
         return agent_dir / "agent.bundle.js"
 
     def _connect_gadget_device(self, frida_mod, serial):
-        """Gadget 模式：通过 adb forward 将手机本地 127.0.0.1:27042 映射到宿主机独立端口后走 remote device 连接。"""
+        """Gadget 模式：通过 adb forward 将手机本地 Gadget 端口映射到宿主机独立端口后走 remote device 连接。"""
+        from .gadget import recall_gadget_port
+
         local_port = int(self.options.get("gadget_local_port") or 27043)
-        gadget_port = int(self.options.get("gadget_port") or 27042)
+        gadget_port = int(
+            self.options.get("gadget_port")
+            or recall_gadget_port(serial, str(self.package))
+            or 27042
+        )
         if serial:
             _run_adb(["forward", f"tcp:{local_port}", f"tcp:{gadget_port}"], serial=serial, timeout=8)
             addr = f"127.0.0.1:{local_port}"
@@ -674,7 +681,14 @@ class HookSession(BaseSession):
         """Gadget 模式：配置 adb forward、冷启动 App（若 on_load=wait 会阻塞在 loadLibrary 等连接）并连接 remote device。"""
         import socket
 
-        gadget_port = int(self.options.get("gadget_port") or 27042)
+        from .gadget import recall_gadget_port, remember_gadget_port
+
+        gadget_port = int(
+            self.options.get("gadget_port")
+            or recall_gadget_port(serial, str(self.package))
+            or 27042
+        )
+        remember_gadget_port(serial, str(self.package), gadget_port)
         local_port = int(self.options.get("gadget_local_port") or 0)
         if local_port <= 0:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:

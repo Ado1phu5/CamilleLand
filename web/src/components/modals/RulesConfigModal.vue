@@ -14,6 +14,7 @@ const RULE_DESCS = {
   R2: '堆栈命中第三方 SDK 的个人信息采集行为（同意前强制高危）',
   R3: '隐私政策同意前申请敏感权限（permission 模块）',
   R4: '10 秒滑动窗口内同一行为/主体累计次数超过阈值',
+  R5: '对应运行时权限未授予/被拒绝，或权限弹窗申请窗口内尚未授予即调用敏感接口',
 }
 
 const config = reactive({
@@ -21,6 +22,7 @@ const config = reactive({
   R2: { enabled: true, level: 'medium' },
   R3: { enabled: true, level: 'medium' },
   R4: { enabled: true, level: 'medium', thresholds: { default: 3, clipboard: 10 } },
+  R5: { enabled: true, level: 'medium' },
 })
 
 onMounted(async () => {
@@ -62,6 +64,7 @@ async function save() {
           clipboard: Math.max(1, Number(config.R4.thresholds.clipboard) || 10),
         },
       },
+      R5: { enabled: config.R5.enabled, level: config.R5.level },
     }
     await put('/api/rules-config', body)
     toast('规则配置已保存：新建会话立即生效，运行中会话按后端引擎配置生效', 'success', 4200)
@@ -75,7 +78,7 @@ async function save() {
 </script>
 
 <template>
-  <ModalShell title="合规规则配置（R1 ~ R4）" width="660px" @close="store.ui.showRules = false">
+  <ModalShell title="合规规则配置（R1 ~ R5）" width="660px" @close="store.ui.showRules = false">
     <div v-if="loading" class="loading-tip">正在加载规则配置…</div>
     <template v-else>
       <div class="rule-rows">

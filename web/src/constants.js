@@ -23,6 +23,7 @@ export const RULES_META = [
   { rule_id: 'R2', name: '第三方SDK私自收集', default_level: 'medium', short: 'SDK私自收集' },
   { rule_id: 'R3', name: '同意前申请敏感权限', default_level: 'medium', short: '同意前权限' },
   { rule_id: 'R4', name: '高频/超范围读取', default_level: 'medium', short: '高频读取' },
+  { rule_id: 'R5', name: '权限未授予/申请中读取', default_level: 'medium', short: '未授权读取' },
 ]
 
 export const RULE_SHORT_NAMES = {
@@ -30,6 +31,7 @@ export const RULE_SHORT_NAMES = {
   R2: 'SDK私自收集',
   R3: '同意前权限',
   R4: '高频读取',
+  R5: '未授权读取',
 }
 
 export const LEVEL_LABELS = {
