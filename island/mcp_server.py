@@ -652,7 +652,8 @@ def build_server(client: IslandClient | None = None) -> Any:
         "向正在运行的会话动态下发自定义 Java 方法 Hook（无需重启 App 或会话），同时保存到全局自定义 Hook 库。"
         "class_name 如 'android.telephony.TelephonyManager'，method_name 如 'getImei'（构造函数填 $init 或 <init>），"
         "args 为参数类型名列表用于过滤特定重载（如 ['int']，留空匹配所有重载）。"
-        "注意：这是运行任意目标 Java 方法 Hook 的敏感操作，仅对授权测试目标使用。下发后会自动确保 custom 模块已开启。",
+        "注意：这是 Hook 目标 Java 方法的敏感操作，仅对授权测试目标使用。下发后会自动开启当前会话的 custom 模块。"
+        "该规则会持久化到全局自定义 Hook 库并在后续会话自动加载；若它与内置模块 Hook 了同一方法签名，后加载的自定义 Hook 会覆盖内置监听回调，做临时验证后建议及时清理规则。",
     )
     def add_custom_hook(
         session_id: str,

@@ -385,6 +385,11 @@ function checkRequestPermission() {
     hook('androidx.core.app.ActivityCompat', [
         {'methodName': 'requestPermissions', 'action': action, 'messages': '申请具体权限看"参数1"'}
     ], mod);
+
+    // 原生框架直调（未使用 AndroidX 的 App，ActivityCompat 内部委托也会被 g_hookDepth 防重入去重）
+    hook('android.app.Activity', [
+        {'methodName': 'requestPermissions', 'action': action, 'messages': '申请具体权限看"参数1"'}
+    ], mod);
 }
 
 // 获取电话相关信息 -> phone

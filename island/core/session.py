@@ -499,6 +499,8 @@ class HookSession(BaseSession):
                     print(f"[Island] module_error: {data.get('module')} -> {data.get('error')}")
                 elif mtype == "ready":
                     pass
+            elif message.get("type") == "log":
+                print(f"[AgentJS] {message.get('payload')}", flush=True)
             elif message.get("type") == "error":
                 print(f"[Island] frida script error: {message.get('description') or message}")
         except Exception:
@@ -553,18 +555,25 @@ class HookSession(BaseSession):
             raise RuntimeError(f"包名 {self.package} 当前未在运行，请先手动打开 APP 再使用 attach，或直接填写进程 PID")
         return int(target_pid)
 
-    def _cold_launch_and_attach(self, serial: str | None) -> int:
-        """绕过 frida spawn 启动门控：am start 拉起 + 高频轮询 pidof 抢 PID attach。"""
-        import time
+    def _force_stop_sync(self, pkg: str, serial: str | None, timeout_s: float = 4.0) -> None:
+        """执行 am force-stop 并轮询确认旧进程已退出。
 
-        pkg = str(self.package)
+        Android 的 force-stop 在 AMS 内异步杀进程；若紧接着 am start，intent 会被投递给
+        尚未死透的旧实例（am start 打印 delivered to currently running instance），随后旧进程
+        被杀且不会再拉起新进程。真机多次重连失败即源于此竞态。
+        """
         _run_adb(["shell", "am", "force-stop", pkg], serial=serial, timeout=8)
-        try:
-            _run_adb(["shell", "input", "keyevent", "KEYCODE_WAKEUP"], serial=serial, timeout=3)
-            _run_adb(["shell", "wm", "dismiss-keyguard"], serial=serial, timeout=3)
-        except Exception:
-            pass
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            try:
+                out = _run_adb(["shell", "pidof", pkg], serial=serial, timeout=2).decode().strip()
+            except Exception:
+                out = ""
+            if not out:
+                return
+            time.sleep(0.15)
 
+    def _resolve_launcher_comp(self, pkg: str, serial: str | None) -> str:
         comp = f"{pkg}/.MainActivity"
         try:
             raw = _run_adb(
@@ -577,12 +586,32 @@ class HookSession(BaseSession):
                 comp = lines[-1]
         except Exception:
             pass
+        return comp
 
-        t_start = time.time()
+    def _wake_and_start_activity(self, comp: str, serial: str | None) -> None:
+        try:
+            _run_adb(["shell", "input", "keyevent", "KEYCODE_WAKEUP"], serial=serial, timeout=3)
+            _run_adb(["shell", "wm", "dismiss-keyguard"], serial=serial, timeout=3)
+        except Exception:
+            pass
+        # FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TASK (0x10008000)：
+        # 清理残留任务栈（尤其是 force-stop 后仍悬浮的系统权限弹窗 GrantPermissionsActivity，
+        # 否则系统会报 "intent has been delivered to currently running top-most instance" 而不再拉起新进程）
         threading.Thread(
-            target=lambda: _run_adb(["shell", "am", "start", "-n", comp], serial=serial, timeout=20),
+            target=lambda: _run_adb(["shell", "am", "start", "-n", comp, "-f", "0x10008000"], serial=serial, timeout=15),
             daemon=True,
         ).start()
+
+    def _cold_launch_and_attach(self, serial: str | None) -> int:
+        """绕过 frida spawn 启动门控：同步等待 force-stop 完成 -> am start 拉起 + 高频轮询 pidof 抢 PID attach。"""
+        pkg = str(self.package)
+        self._force_stop_sync(pkg, serial)
+        comp = self._resolve_launcher_comp(pkg, serial)
+
+        t_start = time.time()
+        last_start = 0.0
+        self._wake_and_start_activity(comp, serial)
+        last_start = t_start
 
         while time.time() - t_start < 15:
             if self._stop_event.is_set():
@@ -596,6 +625,13 @@ class HookSession(BaseSession):
                     cost = round(time.time() - t_start, 2)
                     self._emit_marker("note", f"冷启动发现进程 PID={tok}（{cost}s），正在抢 attach")
                     return int(tok)
+            # 若前一次 am start 被系统或延迟 force-stop 吞掉，1.8s 后自动补发拉起
+            if time.time() - last_start > 1.8:
+                last_start = time.time()
+                threading.Thread(
+                    target=lambda: _run_adb(["shell", "am", "start", "-n", comp, "-f", "0x10008000"], serial=serial, timeout=15),
+                    daemon=True,
+                ).start()
             time.sleep(0.05)
         raise RuntimeError(f"拉起 {pkg} 后 15 秒内未发现进程（启动组件 {comp}），请检查包名或应用是否被系统拦截")
 
@@ -646,32 +682,19 @@ class HookSession(BaseSession):
                 local_port = s.getsockname()[1]
         self._gadget_local_port = local_port
 
+        # 先确认旧进程死透（避免 am start 投递给将死实例），按需 pm clear 后再拉起
+        self._force_stop_sync(str(self.package), serial)
         if self.options.get("clear_data") and not str(self.package).isdigit():
-            _run_adb(["shell", "am", "force-stop", str(self.package)], serial=serial, timeout=8)
-            _run_adb(["shell", "pm", "clear", str(self.package)], serial=serial, timeout=15)
-            self._emit_marker("note", "已清除应用数据复现首启状态")
+            try:
+                _run_adb(["shell", "pm", "clear", str(self.package)], serial=serial, timeout=15)
+                self._emit_marker("note", "已清除应用数据复现首启状态")
+            except Exception as e:
+                self._emit_marker("note", f"系统限制 pm clear（非 Root 国产 ROM 常见），已跳过清数据继续启动：{str(e)[:120]}")
 
-        # 先启动 App，再建立端口转发（App 进程启动后 Gadget 内部会立即监听本地 127.0.0.1:gadget_port）
+        comp = self._resolve_launcher_comp(str(self.package), serial)
         if serial:
-            _run_adb(["shell", "am", "force-stop", str(self.package)], serial=serial, timeout=8)
-
-        comp = f"{self.package}/.MainActivity"
-        try:
-            raw = _run_adb(
-                ["shell", "cmd", "package", "resolve-activity", "--brief", "-c", "android.intent.category.LAUNCHER", str(self.package)],
-                serial=serial, timeout=6,
-            ).decode("utf-8", "ignore")
-            lines = [ln.strip() for ln in raw.splitlines() if "/" in ln]
-            if lines:
-                comp = lines[-1]
-        except Exception:
-            pass
-
-        if serial:
-            threading.Thread(
-                target=lambda: _run_adb(["shell", "am", "start", "-n", comp], serial=serial, timeout=20),
-                daemon=True,
-            ).start()
+            self._wake_and_start_activity(comp, serial)
+        last_start_ts = time.time()
 
         if serial:
             _run_adb(["forward", f"tcp:{local_port}", f"tcp:{gadget_port}"], serial=serial, timeout=8)
@@ -711,6 +734,14 @@ class HookSession(BaseSession):
                         return
             except Exception as e:
                 last_err = e
+            if serial and time.time() - last_start_ts > 2.5:
+                last_start_ts = time.time()
+                try:
+                    pid_now = _run_adb(["shell", "pidof", str(self.package)], serial=serial, timeout=2).decode().strip()
+                except Exception:
+                    pid_now = ""
+                if not pid_now:
+                    self._wake_and_start_activity(comp, serial)
             time.sleep(0.4)
         try:
             frida_mod.get_device_manager().remove_remote_device(addr)
@@ -760,9 +791,12 @@ class HookSession(BaseSession):
                 pass
 
             if self.options.get("clear_data") and not str(self.package).isdigit():
-                _run_adb(["shell", "am", "force-stop", str(self.package)], serial=serial, timeout=8)
-                out = _run_adb(["shell", "pm", "clear", str(self.package)], serial=serial, timeout=15).decode("utf-8", "ignore")
-                self._emit_marker("note", f"已清除应用数据复现首启状态（{out.strip()}）")
+                self._force_stop_sync(str(self.package), serial)
+                try:
+                    out = _run_adb(["shell", "pm", "clear", str(self.package)], serial=serial, timeout=15).decode("utf-8", "ignore")
+                    self._emit_marker("note", f"已清除应用数据复现首启状态（{out.strip()}）")
+                except Exception as e:
+                    self._emit_marker("note", f"系统限制 pm clear，已跳过清数据继续启动：{str(e)[:120]}")
 
             if launch_mode == "attach":
                 target_pid = self._resolve_running_pid()

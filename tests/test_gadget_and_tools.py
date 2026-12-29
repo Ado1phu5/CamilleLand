@@ -302,5 +302,25 @@ class TestGadgetVersionIntegrity(unittest.TestCase):
                 self.assertEqual(dl.call_count, 1)
 
 
+class TestForceStopSync(unittest.TestCase):
+    def test_waits_until_old_pid_exits_before_returning(self):
+        from island.core.session import HookSession
+        sess = HookSession.__new__(HookSession)
+        seq = iter([b"12345\n", b"12345\n", b"\n"])
+        calls = []
+
+        def fake_adb(args, serial=None, timeout=8):
+            calls.append(args)
+            if "pidof" in args:
+                return next(seq, b"")
+            return b""
+
+        with patch("island.core.session._run_adb", side_effect=fake_adb):
+            sess._force_stop_sync("com.demo.app", "dev1", timeout_s=3.0)
+        pidof_calls = [c for c in calls if "pidof" in c]
+        self.assertEqual(len(pidof_calls), 3)
+        self.assertIn("force-stop", calls[0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
