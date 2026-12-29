@@ -83,14 +83,14 @@ class TestMCPServer(unittest.TestCase):
     def test_01_tools_registered_with_valid_schemas(self):
         tools = asyncio.run(self.srv.list_tools())
         names = [t.name for t in tools]
-        self.assertEqual(len(names), 24, f"工具数量应为 24，实际 {len(names)}: {names}")
-        self.assertEqual(len(set(names)), 24)
+        self.assertEqual(len(names), 25, f"工具数量应为 25，实际 {len(names)}: {names}")
+        self.assertEqual(len(set(names)), 25)
         expected = {
             "get_health", "list_devices", "env_check", "frida_server_status", "control_frida_server",
             "wireless_adb", "list_packages", "manage_permissions", "inject_gadget", "gadget_job_status",
             "start_session", "get_session", "list_sessions", "stop_session", "mark_agreed",
             "set_session_modules", "rules_config", "get_screen", "tap_screen", "press_key",
-            "query_events", "get_event_detail", "add_custom_hook", "export_report",
+            "query_events", "get_event_detail", "add_custom_hook", "export_report", "summarize_compliance_issues",
         }
         self.assertEqual(set(names), expected)
         for t in tools:
@@ -249,6 +249,210 @@ class TestMCPServer(unittest.TestCase):
         r = tool_json(run_tool(self.srv, "set_session_modules", {"session_id": "s2", "modules": {"system": True, "custom": True}}))
         self.assertTrue(r["ok"])
         self.assertEqual(r["enabled_modules"], ["system", "custom"])
+
+    def _mock_session_and_events(self, sid: str, events: list, markers: list | None = None):
+        markers = markers if markers is not None else [{"kind": "agree", "label": "同意隐私政策", "ts_ms": 99999, "extra": "drop"}]
+        self.backend.on("GET", f"/api/sessions/{sid}", lambda req, body, params: {
+            "state": {
+                "session_id": sid, "status": "running", "package": "com.demo.app",
+                "agreed": True, "t0_ts_ms": 5000, "stats": {"total": len(events)},
+            },
+            "session": {"package": "com.demo.app", "status": "running"},
+            "markers": markers,
+        })
+
+        def page_events(req, body, params):
+            after = int(params.get("after_id", 0))
+            limit = int(params.get("limit", 2000))
+            page = [e for e in events if int(e.get("id", 0)) > after][:limit]
+            return {"events": page, "markers": markers}
+
+        self.backend.on("GET", f"/api/sessions/{sid}/events", page_events)
+
+    def test_09_summarize_pagination_aggregation_and_sorting(self):
+        events = []
+        # 构造 2500 条分页数据（每页 2000，第二页 500 < 2000 终止）
+        # 中危组 200 条（merged_hits=400），高危组 100 条（merged_hits=100），另 2200 条非风险噪声 + 1 条补足 2501
+        for i in range(1, 101):
+            events.append({
+                "id": i, "ts_ms": 1000 + i, "module": "system", "action": "getAndroidId",
+                "messages": "获取安卓ID", "arg": f"aid-{i}", "count": 1, "agreed": False,
+                "subject": "APP本身", "is_third_party": False, "verdict_level": "high",
+                "rules": [{"rule_id": "R1", "name": "同意前收集个人信息", "level": "high"}],
+                "screenshot": "ev1.png", "stacks": "at a.b.c\nat d.e.f",
+            })
+        for i in range(101, 301):
+            events.append({
+                "id": i, "ts_ms": 2000 + i, "module": "location", "action": "getLastKnownLocation",
+                "messages": "获取位置", "arg": "lng=113", "count": 2, "agreed": True,
+                "subject": "高德SDK", "is_third_party": True, "verdict_level": "medium",
+                "rules": [{"rule_id": "R2", "name": "第三方SDK私自收集", "level": "medium"}],
+                "screenshot": "", "stacks": "",
+            })
+        for i in range(301, 2502):
+            events.append({
+                "id": i, "ts_ms": 3000 + i, "module": "network", "action": "getNetworkType",
+                "messages": "查网络", "arg": "wifi", "count": 1, "agreed": True,
+                "subject": "APP本身", "is_third_party": False, "verdict_level": "none",
+                "rules": [], "screenshot": "", "stacks": "",
+            })
+        self.assertEqual(len(events), 2501)
+        self._mock_session_and_events("spage", events)
+
+        out = tool_json(run_tool(self.srv, "summarize_compliance_issues", {"session_id": "spage"}))
+        self.assertEqual(out["total_events_scanned"], 2501)
+        self.assertEqual(out["risk_events_total"], 300)
+        self.assertEqual(out["matched_events_in_filter"], 300)
+        self.assertEqual(out["issues_returned"], 2)
+        self.assertFalse(out["has_more_issues"])
+        self.assertEqual(out["package"], "com.demo.app")
+        self.assertEqual(out["t0_ts_ms"], 5000)
+        self.assertEqual(out["markers"], [{"kind": "agree", "label": "同意隐私政策", "ts_ms": 99999}])
+
+        # 分页参数 after_id 递进验证
+        ev_calls = [c for c in self.backend.calls if c[1] == "/api/sessions/spage/events"]
+        self.assertEqual(len(ev_calls), 2, f"应请求 2 页事件，实际 {len(ev_calls)}")
+        self.assertEqual([int(c[2]["after_id"]) for c in ev_calls], [0, 2000])
+        self.assertTrue(all(int(c[2]["limit"]) == 2000 for c in ev_calls))
+
+        # 高危在前，中危在后
+        self.assertEqual(out["issues"][0]["level"], "high")
+        self.assertEqual(out["issues"][1]["level"], "medium")
+        i0, i1 = out["issues"]
+        self.assertEqual(i0["rule_ids"], ["R1"])
+        self.assertEqual(i0["title"], "同意前收集个人信息 - 获取安卓ID")
+        self.assertEqual(i0["event_count"], 100)
+        self.assertEqual(i0["merged_hits"], 100)
+        self.assertEqual(i0["pre_consent_count"], 100)
+        self.assertEqual(i0["post_consent_count"], 0)
+        self.assertEqual(i0["evidence_screenshots"], ["ev1.png"])
+        self.assertEqual(i0["evidence_urls"], ["http://127.0.0.1:18765/api/evidence/ev1.png"])
+        self.assertTrue(i0["recommendation"])
+        self.assertIn("整改建议", i0["recommendation"])
+
+        self.assertEqual(i1["merged_hits"], 400)
+        self.assertEqual(i1["sdk_related"], True)
+        self.assertEqual(i1["top_subjects"], [{"subject": "高德SDK", "count": 200}])
+        self.assertEqual(out["top_sdks"][0]["subject"], "高德SDK")
+        self.assertIn("summary_text", out)
+        self.assertTrue(len(out["summary_text"]) > 30)
+
+    def test_10_summarize_filters_truncation_and_samples(self):
+        long_arg = "A" * 300
+        long_stack = "\n".join(f"frame.line{idx}(File.java:{idx})" for idx in range(20))
+        events = [
+            {"id": 1, "ts_ms": 10, "module": "phone", "action": "getImei", "arg": long_arg,
+             "stacks": long_stack, "count": 5, "agreed": False, "subject": "SDK甲", "is_third_party": True,
+             "verdict_level": "high", "screenshot": f"s{idx}.png", "rules": [{"rule_id": "R1", "name": "同意前收集个人信息"}]}
+            for idx in range(1, 6)
+        ]
+        for idx, e in enumerate(events):
+            e = dict(e)
+            e["screenshot"] = f"shot{idx}.png"
+            events[idx] = e
+        # 补 2 条 low（module=app）、1 条 medium（module=system，同意前）、3 条无风险
+        events += [
+            {"id": 10, "ts_ms": 20, "module": "app", "action": "getInstalledPackages", "arg": "a", "count": 1,
+             "agreed": True, "subject": "APP本身", "is_third_party": False, "verdict_level": "low", "rules": []},
+            {"id": 11, "ts_ms": 21, "module": "app", "action": "getInstalledApplications", "arg": "b", "count": 1,
+             "agreed": True, "subject": "APP本身", "is_third_party": False, "verdict_level": "low",
+             "rules": [{"rule_id": "R4", "name": "高频/超范围读取", "level": "low"}]},
+            {"id": 12, "ts_ms": 22, "module": "system", "action": "getDeviceId", "arg": "c", "count": 3,
+             "agreed": False, "subject": "SDK乙", "is_third_party": True, "verdict_level": "medium",
+             "rules": [{"rule_id": "R2", "name": "第三方SDK私自收集", "level": "medium"}]},
+            {"id": 20, "ts_ms": 30, "module": "network", "action": "ping", "arg": "x", "count": 1,
+             "agreed": True, "subject": "APP本身", "is_third_party": False, "verdict_level": "none", "rules": []},
+            {"id": 21, "ts_ms": 31, "module": "network", "action": "dns", "arg": "y", "count": 1,
+             "agreed": False, "subject": "APP本身", "is_third_party": False, "verdict_level": "none", "rules": []},
+        ]
+        # 把前 5 条改成 5 个不同 action 以形成多个分组测截断
+        for idx in range(5):
+            events[idx]["action"] = f"getImei_{idx}"
+        self._mock_session_and_events("sfilt", events)
+
+        # 1) max_issues=2 截断 + 无风险排除 + sample_args 150 字截断 + 截图最多 3 个
+        out = tool_json(run_tool(self.srv, "summarize_compliance_issues", {
+            "session_id": "sfilt", "only_risk": True, "max_issues": 2,
+        }))
+        self.assertEqual(out["total_events_scanned"], 10)
+        self.assertEqual(out["risk_events_total"], 8)
+        self.assertEqual(out["matched_events_in_filter"], 8)
+        self.assertEqual(out["issues_returned"], 2)
+        self.assertTrue(out["has_more_issues"])
+        self.assertEqual(out["severity_counts"], {"high": 5, "medium": 1, "low": 2, "none": 0})
+        top_issue = out["issues"][0]
+        self.assertEqual(top_issue["level"], "high")
+        self.assertEqual(top_issue["event_count"], 1)
+        self.assertEqual(top_issue["merged_hits"], 5)
+        self.assertEqual(top_issue["sample_args"], ["A" * 150])
+        self.assertEqual(len(top_issue["sample_stack"].splitlines()), 8)
+
+        # 2) 模块过滤 + 同意前过滤（agreed=False -> 仅同意前）+ include_sample_stack=False
+        out_mod = tool_json(run_tool(self.srv, "summarize_compliance_issues", {
+            "session_id": "sfilt", "only_risk": False, "module": "system", "agreed": False, "include_sample_stack": False,
+        }))
+        self.assertEqual(out_mod["matched_events_in_filter"], 1)
+        self.assertEqual(out_mod["issues"][0]["module"], "system")
+        self.assertEqual(out_mod["issues"][0]["sample_stack"], "")
+
+        # agreed=True 只统计同意后
+        out_post = tool_json(run_tool(self.srv, "summarize_compliance_issues", {
+            "session_id": "sfilt", "only_risk": False, "agreed": True, "max_issues": 100,
+        }))
+        self.assertEqual(out_post["matched_events_in_filter"], 3)
+        self.assertFalse(out_post["has_more_issues"])
+        self.assertEqual(out_post["severity_counts"]["none"], 1)
+
+    def test_11_summarize_empty_session(self):
+        self._mock_session_and_events("sempty", [])
+        out = tool_json(run_tool(self.srv, "summarize_compliance_issues", {"session_id": "sempty"}))
+        self.assertEqual(out["issues"], [])
+        self.assertEqual(out["issues_returned"], 0)
+        self.assertFalse(out["has_more_issues"])
+        self.assertEqual(out["total_events_scanned"], 0)
+        self.assertEqual(out["severity_counts"], {"high": 0, "medium": 0, "low": 0, "none": 0})
+        self.assertIn("未采集到任何事件", out["summary_text"])
+
+    def test_12_prompts_listed_and_rendered(self):
+        expected_prompts = {
+            "compliance_first_launch_audit",
+            "permission_dialog_compliance_audit",
+            "sdk_tracking_audit",
+            "non_root_injection_guide",
+        }
+        listed = asyncio.run(self.srv.list_prompts())
+        names = {p.name for p in listed}
+        self.assertTrue(expected_prompts.issubset(names), f"缺少 prompt: {expected_prompts - names}")
+
+        def render(name: str, args: dict | None = None) -> str:
+            res = asyncio.run(self.srv.get_prompt(name, args))
+            chunks = []
+            for msg in res.messages:
+                content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
+                text = content.get("text") if isinstance(content, dict) else getattr(content, "text", None)
+                if text:
+                    chunks.append(text)
+            return "\n".join(chunks)
+
+        t1 = render("compliance_first_launch_audit", {"package": "com.audit.first", "serial": "dev-01"})
+        self.assertIn("com.audit.first", t1)
+        self.assertIn("dev-01", t1)
+        for kw in ("mark_agreed", "inject_gadget", "gadget_job_status", "manage_permissions", "tap_screen", "summarize_compliance_issues", "add_custom_hook", "export_report", "409"):
+            self.assertIn(kw, t1)
+
+        t2 = render("permission_dialog_compliance_audit", {"package": "com.audit.perm"})
+        self.assertIn("com.audit.perm", t2)
+        for kw in ("manage_permissions", "permission", "query_events", "tap_screen", "summarize_compliance_issues"):
+            self.assertIn(kw, t2)
+
+        t3 = render("sdk_tracking_audit", {"package": "com.audit.sdk"})
+        self.assertIn("com.audit.sdk", t3)
+        for kw in ("rules_config", "thresholds", "get_event_detail", "summarize_compliance_issues", "top_sdks"):
+            self.assertIn(kw, t3)
+
+        t4 = render("non_root_injection_guide")
+        for kw in ("inject_gadget", "jailed", "control_frida_server", "INTERNET", "409", "manage_permissions", "600"):
+            self.assertIn(kw, t4)
 
 
 if __name__ == "__main__":

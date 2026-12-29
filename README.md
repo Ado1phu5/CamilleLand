@@ -32,7 +32,7 @@ CamilleLand 将 Camille 的 Frida 敏感接口 Hook 能力与现代化的 Web �
 - **权限预授权与无线调试工具箱**：
   - **权限预授权（免 Root）**：通过 `pm grant/revoke` 管理定位、相机、麦克风、通讯录、电话、存储等 9 类敏感运行时权限，支持一键全授/全撤，方便对照测试「授权后超范围收集」「拒绝权限后是否偷跑」。
   - **无线调试 / Shizuku**：支持 `adb connect` 无线连接、`adb pair` 配对码配对、USB 切换 `tcpip` 网络监听；提供 Shizuku 安装/服务/`rish` 状态检测及能力边界说明。
-- **内置 MCP Server（AI Agent 自动检测）**：提供 24 个 MCP 工具（stdio / Streamable HTTP，兼容 mcp 1.x / 2.x），支持多模态截图+坐标网格看屏点击、事件过滤分页、自动拉起后端，可直接接入 WorkBuddy / Claude Desktop 自动跑隐私合规检测闭环（见下文「MCP 接入」）。
+- **内置 MCP Server（AI Agent 自动检测）**：提供 25 个 MCP 工具与 4 个内置合规检测 SOP Prompts（stdio / Streamable HTTP，兼容 mcp 1.x / 2.x），支持多模态截图+坐标网格看屏点击、合规问题聚合结论清单、事件过滤分页、自动拉起后端，可直接接入 WorkBuddy / Claude Desktop 自动跑隐私合规检测闭环（见下文「MCP 接入」）。
 
 ## 环境要求
 
@@ -164,7 +164,7 @@ python island/mcp_server.py --transport streamable-http --host 127.0.0.1 --port 
 
 客户端连接地址：`http://127.0.0.1:18766/mcp`。
 
-### 24 个 MCP 工具一览
+### 25 个 MCP 工具一览
 
 | 分组 | 工具名 | 说明 |
 | --- | --- | --- |
@@ -191,7 +191,22 @@ python island/mcp_server.py --transport streamable-http --host 127.0.0.1 --port 
 | 事件与 Hook | `query_events` | 多条件过滤 + 摘要/精简事件流 + 游标分页 |
 | | `get_event_detail` | 单条事件完整调用栈 + 取证截图图片返回 |
 | | `add_custom_hook` | 动态下发自定义 Java 方法 Hook（自动开启 custom 模块并持久化） |
-| 报告 | `export_report` | 导出 Word / Excel 报告并返回本地文件路径 |
+| 聚合与报告 | `summarize_compliance_issues` | 自动分页拉全会话事件并按规则+模块+操作聚合为问题清单（级别、次数、同意前/后分布、SDK 主体、参数样本、证据截图 URL、调用栈样本与整改建议），并给出可直接复述的 `summary_text` 结论；支持 `only_risk` / `module` / `agreed`（False=仅同意前、True=仅同意后）/ `max_issues` 过滤与截断 |
+| | `export_report` | 导出 Word / Excel 报告并返回本地文件路径 |
+
+### 内置合规检测 SOP Prompts
+
+MCP Server 同时内置 4 个标准 MCP Prompts（`prompts/list` / `prompts/get` 可获取），把标准测试流程直接交给模型按步骤执行：
+
+| Prompt 名称 | 参数 | 适用场景 |
+| --- | --- | --- |
+| `compliance_first_launch_audit` | `package`（必填）、`serial`（可选） | 首启「同意隐私政策前违规收集」专项：选路注入 → 隐私弹窗停留取证（先不点同意）→ 点击同意并 `mark_agreed` → 前后对比 → 聚合与导出报告 |
+| `permission_dialog_compliance_audit` | `package`（必填）、`serial`（可选） | 权限弹窗合规专项：弹窗前是否偷跑（对比 `permission` 模块 `requestPermissions` 事件与敏感接口事件先后）、拒绝后是否偷跑、授权后是否超范围 |
+| `sdk_tracking_audit` | `package`（必填）、`serial`（可选） | 第三方 SDK 私自收集与高频超范围（R2 / R4）：静置观察自启动与后台轮询、SDK 栈归属核查、阈值对照、取证截图与整改建议汇总 |
+| `non_root_injection_guide` | 无参数 | 非 Root 真机选路与排障指引（jailed 拦截、Gadget 适用边界、国产 ROM 安装确认页处理、INTERNET 权限、409 并发互斥与重连说明） |
+
+> **WorkBuddy 等客户端怎么用**：若客户端聊天框提供 MCP Prompts 菜单，可直接选择模板填入参数；若没有展示 Prompt 入口，直接用自然语言调用工具也会按上述逻辑工作，例如对 AI 发送：
+> 「用 camilleland 按首启同意前收集专项流程，检测 serial 为 `306522a8` 的设备上的 `com.example.app`，最后给我聚合问题结论并导出 Word。」
 
 ## 目录结构
 

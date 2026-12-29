@@ -37,7 +37,7 @@ if __package__ in (None, ""):
 
 import httpx
 
-from island.core.models import DATA_DIR, MODULE_LABELS, MODULES
+from island.core.models import DATA_DIR, MODULE_LABELS, MODULES, RULES_META
 
 # 兼容 mcp 1.x / 2.x
 try:  # mcp 1.x
@@ -570,7 +570,7 @@ def build_server(client: IslandClient | None = None) -> Any:
     @tool(
         "query_events",
         "查询会话事件（面向 LLM 上下文优化）。默认 only_risk=True 只返回命中规则的风险事件；"
-        "额外支持 verdict_level（high/medium/low/none）、subject（如 SDK 名或 APP本身）、agreed（True=仅同意前、False=仅同意后）过滤。"
+        "额外支持 verdict_level（high/medium/low/none）、subject（如 SDK 名或 APP本身）、agreed（按事件发生时是否已点同意过滤：False=仅同意前/T0前、True=仅同意后/T0后）过滤。"
         "默认精简模式：arg/messages 截断到 max_field_chars，stacks 只保留 stack_top 前 5 行；include_stack=True 返回完整调用栈。"
         "翻页：传上一页返回的 last_id 作为 after_id。",
     )
@@ -686,7 +686,276 @@ def build_server(client: IslandClient | None = None) -> Any:
             "tip": "Hook 规则已下发并持久化。触发对应方法后可用 query_events(module='custom', only_risk=False) 查看捕获记录。",
         }
 
-    # ---------------- 6. 报告导出 ----------------
+    # ---------------- 6. 合规问题聚合与报告导出 ----------------
+
+    @tool(
+        "summarize_compliance_issues",
+        "面向结论的合规问题聚合清单（无需逐条读取几百条原始事件）。自动分页拉全会话事件并按「主要规则+模块+操作」分组。"
+        "only_risk=True 仅统计 verdict_level != 'none' 的违规事件，False 统计全部行为；module 可选模块过滤；"
+        "agreed=False 仅统计同意前事件（事件 agreed=False），agreed=True 仅统计同意后事件，None 不过滤；"
+        "max_issues 返回条目上限（最大 100）。event_count 为事件条数，merged_hits 为累加 count 的合并调用次数。"
+        "返回问题清单（含级别、证据截图 URL、栈顶样本与整改建议）、severity_counts、top_sdks 及可直接复述给用户的 summary_text。",
+    )
+    def summarize_compliance_issues(
+        session_id: str,
+        only_risk: bool = True,
+        module: str = "",
+        agreed: Optional[bool] = None,
+        max_issues: int = 30,
+        include_sample_stack: bool = True,
+    ) -> dict:
+        if not session_id:
+            raise ValueError("session_id 不能为空")
+        try:
+            from island.core.report import RULE_DESC
+        except Exception:
+            RULE_DESC = {}
+        rule_names = {r["rule_id"]: r["name"] for r in RULES_META}
+        rule_advice = {
+            rid: (vals[2] if isinstance(vals, (tuple, list)) and len(vals) >= 3 else "")
+            for rid, vals in (RULE_DESC or {}).items()
+        }
+        level_rank = {"high": 0, "medium": 1, "low": 2, "none": 3}
+        max_issues = max(1, min(int(max_issues), 100))
+        page_limit = 2000
+        safety_cap = 100000
+
+        detail = client.get(f"/api/sessions/{session_id}")
+        state = detail.get("state") or {}
+        sess_info = detail.get("session") or {}
+        markers_raw = detail.get("markers") or []
+
+        all_events: list[dict] = []
+        after_id = 0
+        markers_from_events: list = []
+        while len(all_events) < safety_cap:
+            data = client.get(
+                f"/api/sessions/{session_id}/events",
+                params={"after_id": after_id, "only_risk": False, "limit": page_limit},
+            )
+            page = data.get("events") or []
+            if not markers_from_events and data.get("markers"):
+                markers_from_events = data["markers"]
+            if not page:
+                break
+            all_events.extend(page)
+            page_ids = [int(e["id"]) for e in page if e.get("id") is not None]
+            next_after = max(page_ids) if page_ids else after_id
+            if len(page) < page_limit or next_after <= after_id:
+                break
+            after_id = next_after
+        all_events = all_events[:safety_cap]
+        if not markers_raw:
+            markers_raw = markers_from_events
+
+        risk_events_total = sum(1 for e in all_events if (e.get("verdict_level") or "none") != "none")
+        filtered: list[dict] = []
+        for ev in all_events:
+            lv = ev.get("verdict_level") or "none"
+            if only_risk and lv == "none":
+                continue
+            if module and ev.get("module") != module:
+                continue
+            if agreed is not None and bool(ev.get("agreed")) != bool(agreed):
+                continue
+            filtered.append(ev)
+
+        severity_counts = {"high": 0, "medium": 0, "low": 0, "none": 0}
+        pre_risk_groups: set = set()
+        pre_risk_count = 0
+        for ev in filtered:
+            lv = ev.get("verdict_level") or "none"
+            severity_counts[lv] = severity_counts.get(lv, 0) + 1
+            if lv != "none" and not ev.get("agreed"):
+                pre_risk_count += 1
+
+        def _rule_entries(ev: dict) -> list[dict]:
+            out = []
+            for r in ev.get("rules") or []:
+                if isinstance(r, dict):
+                    out.append(r)
+                elif isinstance(r, str) and r:
+                    out.append({"rule_id": r, "name": rule_names.get(r, r), "level": ev.get("verdict_level")})
+            if not out and (ev.get("verdict_level") or "none") != "none":
+                out.append({"rule_id": "R1", "name": rule_names.get("R1", "违规"), "level": ev.get("verdict_level")})
+            return out
+
+        groups: dict[tuple, dict] = {}
+        for ev in filtered:
+            entries = _rule_entries(ev)
+            primary_rid = str(entries[0].get("rule_id") or "R?") if entries else "NONE"
+            primary_name = (entries[0].get("name") if entries else "") or rule_names.get(primary_rid, "常规未命中行为")
+            mod = ev.get("module") or ""
+            act = ev.get("action") or ""
+            key = (primary_rid, mod, act)
+            g = groups.get(key)
+            if g is None:
+                msg_label = str(ev.get("messages") or "").strip().splitlines()[0] if ev.get("messages") else ""
+                action_label = msg_label[:40] if msg_label else (act or mod or "未知操作")
+                g = {
+                    "key": key,
+                    "rule_ids": [],
+                    "primary_rule_id": primary_rid,
+                    "rule_name": primary_name,
+                    "module": mod,
+                    "module_label": MODULE_LABELS.get(mod, mod),
+                    "action": act,
+                    "title": f"{primary_name} - {action_label}",
+                    "level": "none",
+                    "event_count": 0,
+                    "merged_hits": 0,
+                    "first_ts_ms": None,
+                    "last_ts_ms": None,
+                    "pre_consent_count": 0,
+                    "post_consent_count": 0,
+                    "subjects": {},
+                    "sdk_related": False,
+                    "sample_args": [],
+                    "screenshots": [],
+                    "sample_stack": "",
+                    "recommendation": rule_advice.get(primary_rid, ""),
+                }
+                groups[key] = g
+            for entry in entries:
+                rid = str(entry.get("rule_id") or "")
+                if rid and rid not in g["rule_ids"]:
+                    g["rule_ids"].append(rid)
+            ev_lv = ev.get("verdict_level") or "none"
+            if level_rank.get(ev_lv, 3) < level_rank.get(g["level"], 3):
+                g["level"] = ev_lv
+            try:
+                cnt = max(1, int(ev.get("count") or 1))
+            except Exception:
+                cnt = 1
+            g["event_count"] += 1
+            g["merged_hits"] += cnt
+            ts = ev.get("ts_ms")
+            if ts is not None:
+                try:
+                    ts_val = int(ts)
+                    g["first_ts_ms"] = ts_val if g["first_ts_ms"] is None else min(g["first_ts_ms"], ts_val)
+                    g["last_ts_ms"] = ts_val if g["last_ts_ms"] is None else max(g["last_ts_ms"], ts_val)
+                except Exception:
+                    pass
+            if bool(ev.get("agreed")):
+                g["post_consent_count"] += 1
+            else:
+                g["pre_consent_count"] += 1
+                if ev_lv != "none":
+                    pre_risk_groups.add(key)
+            sub = ev.get("subject") or "未知主体"
+            g["subjects"][sub] = g["subjects"].get(sub, 0) + 1
+            if ev.get("is_third_party"):
+                g["sdk_related"] = True
+            arg = ev.get("arg")
+            if arg:
+                arg_s = str(arg)[:150]
+                if arg_s and arg_s not in g["sample_args"] and len(g["sample_args"]) < 2:
+                    g["sample_args"].append(arg_s)
+            sc = ev.get("screenshot")
+            if sc and sc not in g["screenshots"] and len(g["screenshots"]) < 3:
+                g["screenshots"].append(sc)
+            if include_sample_stack and not g["sample_stack"] and ev.get("stacks"):
+                g["sample_stack"] = _stack_top(ev.get("stacks"), 8)
+
+        sorted_groups = sorted(
+            groups.values(),
+            key=lambda g: (level_rank.get(g["level"], 3), -g["merged_hits"], -g["event_count"]),
+        )
+        issues = []
+        for g in sorted_groups[:max_issues]:
+            issues.append({
+                "rule_ids": g["rule_ids"],
+                "module": g["module"],
+                "action": g["action"],
+                "title": g["title"],
+                "level": g["level"],
+                "event_count": g["event_count"],
+                "merged_hits": g["merged_hits"],
+                "first_ts_ms": g["first_ts_ms"],
+                "last_ts_ms": g["last_ts_ms"],
+                "pre_consent_count": g["pre_consent_count"],
+                "post_consent_count": g["post_consent_count"],
+                "top_subjects": [
+                    {"subject": s, "count": c}
+                    for s, c in sorted(g["subjects"].items(), key=lambda kv: -kv[1])[:3]
+                ],
+                "sdk_related": g["sdk_related"],
+                "sample_args": g["sample_args"],
+                "evidence_screenshots": g["screenshots"],
+                "evidence_urls": [f"{client.base_url}/api/evidence/{fn}" for fn in g["screenshots"]],
+                "sample_stack": g["sample_stack"] if include_sample_stack else "",
+                "recommendation": g["recommendation"],
+            })
+
+        sdk_stats: dict[str, dict] = {}
+        for ev in filtered:
+            if not ev.get("is_third_party"):
+                continue
+            sub = ev.get("subject") or "未知SDK"
+            st = sdk_stats.setdefault(sub, {"subject": sub, "count": 0, "merged_hits": 0})
+            st["count"] += 1
+            try:
+                st["merged_hits"] += max(1, int(ev.get("count") or 1))
+            except Exception:
+                st["merged_hits"] += 1
+        top_sdks = sorted(sdk_stats.values(), key=lambda x: -x["merged_hits"])[:5]
+
+        package = state.get("package") or sess_info.get("package") or ""
+        session_status = state.get("status") or sess_info.get("status") or ""
+        sess_agreed = bool(state.get("agreed", sess_info.get("agreed", False)))
+        t0_ts_ms = state.get("t0_ts_ms", sess_info.get("t0_ts_ms"))
+        matched_n = len(filtered)
+        scope_label = "风险事件" if only_risk else "行为事件"
+        markers = [
+            {"kind": m.get("kind"), "label": m.get("label"), "ts_ms": m.get("ts_ms")}
+            for m in markers_raw
+        ]
+
+        if not all_events:
+            summary_text = (
+                f"会话 {session_id}（包名 {package or '未知'}）当前未采集到任何事件，无法生成违规问题清单。"
+                f"请确认 Hook 会话处于 running 状态且目标模块已开启，或先在 App 内触发相关操作后再调用本工具。"
+            )
+        elif matched_n == 0:
+            summary_text = (
+                f"该会话共扫描到 {len(all_events)} 条行为事件（其中风险事件 {risk_events_total} 条），"
+                f"但按当前过滤条件（only_risk={only_risk}, module={module or '全部'}, agreed={agreed}）未匹配到任何{scope_label}。"
+                f"建议放宽过滤条件（如 agreed=None、module='' 或 only_risk=False）后重新汇总。"
+            )
+        else:
+            top_titles = "；".join(f"{g['title']}（{g['merged_hits']}次，{g['level']}）" for g in sorted_groups[:3])
+            summary_text = (
+                f"该会话（包名 {package or '未知'}，状态 {session_status}）共扫描 {len(all_events)} 条事件，其中风险事件 {risk_events_total} 条；"
+                f"当前过滤范围内共 {matched_n} 条{scope_label}，聚合为 {len(sorted_groups)} 类问题。"
+                f"其中在同意隐私政策前发生 {pre_risk_count} 次违规收集（涉及 {len(pre_risk_groups)} 类问题）。"
+                f"主要问题包括：{top_titles}。"
+            )
+            if top_sdks:
+                sdk_brief = "、".join(f"{s['subject']}（{s['count']}条）" for s in top_sdks[:3])
+                summary_text += f" 涉及第三方 SDK 违规/收集主体主要为：{sdk_brief}，建议优先升级 SDK 版本并延迟至同意后初始化。"
+            else:
+                summary_text += " 建议结合整改建议将采集行为收敛至隐私政策同意回调之后，并用 export_report 导出正式报告。"
+
+        return {
+            "session_id": session_id,
+            "package": package,
+            "session_status": session_status,
+            "agreed": sess_agreed,
+            "t0_ts_ms": t0_ts_ms,
+            "total_events_scanned": len(all_events),
+            "risk_events_total": risk_events_total,
+            "matched_events_in_filter": matched_n,
+            "issues_returned": len(issues),
+            "has_more_issues": len(sorted_groups) > max_issues,
+            "severity_counts": severity_counts,
+            "top_sdks": top_sdks,
+            "markers": markers,
+            "summary_text": summary_text,
+            "issues": issues,
+        }
+
+    # ---------------- 6b. 报告导出 ----------------
 
     @tool("export_report", "导出指定会话的隐私合规检测报告，返回本地文件绝对路径。format 支持 word（含截图、调用栈与整改建议）或 excel（问题汇总+全量轨迹双 Sheet）。")
     def export_report(session_id: str, format: str = "word", output_dir: str = "") -> dict:
@@ -700,6 +969,154 @@ def build_server(client: IslandClient | None = None) -> Any:
         out_path = out_dir / f"{session_id}_privacy_report.{ext}"
         out_path.write_bytes(content)
         return {"format": fmt, "path": str(out_path), "size": len(content)}
+
+    # ---------------- 7. MCP Prompts（合规检测 SOP 模板） ----------------
+
+    prompt_params = inspect.signature(srv.prompt).parameters
+
+    def prompt(name: str, description: str):
+        kwargs: dict[str, Any] = {"name": name, "description": description}
+        kwargs = {k: v for k, v in kwargs.items() if k in prompt_params}
+        return srv.prompt(**kwargs)
+
+    @prompt("compliance_first_launch_audit", "首启『同意隐私政策前违规收集』专项检测 SOP：覆盖 Root/非 Root 注入选路、权限预清理、隐私弹窗停留取证、T0 同意标记、聚合汇总与导出全流程。")
+    def compliance_first_launch_audit(package: str, serial: str = "") -> str:
+        serial_arg = f'"{serial}"' if serial else '""（默认设备）'
+        return f"""# 首启「同意隐私政策前违规收集」专项 SOP（目标包名：{package}，设备 serial：{serial_arg}）
+
+你是 Android 隐私合规检测 Agent。请严格按以下步骤调用 CamilleLand MCP 工具执行，绝不凭猜测点击坐标：
+
+## 1. 环境预检与注入通道选路
+- 调用 `get_health()` 确认后端健康、Frida 版本与可用模块列表。
+- 调用 `env_check(serial="{serial}")` 与 `frida_server_status(serial="{serial}")` 判断 Root / frida-server 状态：
+  - **Root / full access**：调用 `control_frida_server(serial="{serial}", action="start")` 确保 server 运行。
+  - **非 Root / jailed（受限不可注入）**：禁止直接用普通 am_attach 注入，改用 Gadget 通道：
+    - 方式 A：`inject_gadget(serial="{serial}", package="{package}")` 拿到 `job_id`，再用 `gadget_job_status(job_id=..., wait_seconds=60)` 轮询直至 `status=done` 获取后台会话（若需重新拉起会话则 `start_session(package="{package}", device_serial="{serial}", launch_mode="gadget")`）。
+    - 方式 B：已装好 Gadget 包时直接 `start_session(package="{package}", device_serial="{serial}", launch_mode="gadget")`。
+    - 注意：inject_gadget 会卸载重装重签名 APK（仅用于测试机/授权 App，会丢本地数据）。同设备并发注入会被后端以 **409 拒绝，这是正常的并发保护**，遇到 409 先查询已有任务/会话状态，不要反复重试注入。
+
+## 2. 权限与数据初始化（复现纯净首启）
+- 调用 `manage_permissions(serial="{serial}", package="{package}", action="status")` 查看权限现状。
+- Root 设备调用 `start_session(package="{package}", device_serial="{serial}", clear_data=True, launch_mode="am_attach")` 清数据冷启动抢注入。
+- 非 Root 设备若 `pm clear` 受限（国产 ROM 降级记 marker 而非真清数据），先用 `manage_permissions(serial="{serial}", package="{package}", action="all_revoke")` 撤销运行时权限并手动退出账号/清理缓存后，以 `clear_data=False` 启动；关注 markers 中的降级提示。
+
+## 3. 隐私弹窗停留取证（严禁先点「同意」！）
+- **绝对不要在记录同意前基线前点击『同意』！** 先让隐私政策弹窗原样停留 10~20 秒（SDK 自启动常在此时触发）。
+- 调用 `get_screen(serial="{serial}", grid=True)` 查看弹窗并记录坐标（此阶段除查看外不要点同意/拒绝导致流程提前结束）。
+- 调用 `query_events(session_id=..., only_risk=True, agreed=False, limit=100)` 拉取同意前违规事件（事件 `agreed=False` 表示同意前）；也可用 `summarize_compliance_issues(session_id=..., only_risk=True, agreed=False)` 先做中期小结。
+
+## 4. 点击同意并立即标记 T0
+- 通过 `get_screen(serial="{serial}", grid=True)` 计算『同意』按钮像素坐标，调用 `tap_screen(x=..., y=..., serial="{serial}")` 点击。
+- **点击后立即**调用 `mark_agreed(session_id=..., agreed=True, source="mcp")` 记录 T0 时间戳。
+- 同意后再用 `get_screen` / `tap_screen` / `press_key` 正常浏览几个核心页面（首页、我的、设置等），制造同意后对照样本。
+
+## 5. 复核、动态验证与报告导出
+- 调用 `summarize_compliance_issues(session_id=..., only_risk=True, max_issues=30)` 与 `summarize_compliance_issues(session_id=..., only_risk=True, agreed=False)` 获取按规则聚合的问题清单、证据截图 URL 与整改建议；用 `get_event_detail(session_id=..., event_id=..., include_screenshot=True)` 抽查关键证据截图与完整堆栈。
+- 若发现疑似漏报接口（如特定自定义 SDK 方法），可调用 `add_custom_hook(session_id=..., class_name=..., method_name=..., args=[...], messages=...)` 下发临时 Hook 后复现操作，再用 `query_events(module="custom", only_risk=False)` 验证（验证完注意清理/评估持久化规则影响）。
+- 检测完成后调用 `stop_session(session_id=...)`，再调用 `export_report(session_id=..., format="word")` 和 `export_report(session_id=..., format="excel")` 导出报告，向用户复述 `summary_text` 核心结论与文件路径。"""
+
+    @prompt("permission_dialog_compliance_audit", "权限弹窗合规专项 SOP：验证权限申请时机（是否弹框前偷跑）、拒绝后是否继续读取、授权后是否超范围收集。")
+    def permission_dialog_compliance_audit(package: str, serial: str = "") -> str:
+        return f"""# 权限弹窗合规专项 SOP（目标包名：{package}，serial="{serial}"）
+
+目标：验证 App 权限申请时机是否合规（先弹框说明后调用接口 vs 弹框前偷读）、用户拒绝后是否偷跑、授权后是否超范围高频收集。
+
+## 1. 预置权限与启动 Hook 会话
+- 调用 `manage_permissions(serial="{serial}", package="{package}", action="status")` 记录初始权限状态。
+- 针对目标权限撤销（keys 可选：location, camera, mic, contacts, phone, sms, storage, calendar, notify），例如测定位：
+  `manage_permissions(serial="{serial}", package="{package}", action="revoke", keys=["location"])`
+- 调用 `start_session(package="{package}", device_serial="{serial}", clear_data=False, use_modules=["permission", "location", "system", "phone", "media", "camera", "bluetooth", "custom"])` 启动会话（**use_modules 必须包含 `permission`**，如测其他敏感接口一并加入对应模块；不确定模块名先 `get_health()`）。
+
+## 2. 阶段 A：观察弹框前是否偷跑敏感接口
+- 用 `get_screen(serial="{serial}", grid=True)` 观察是否出现系统权限弹窗；在出现弹框后**先不要点击任何按钮**，停留 5~10 秒。
+- 调用 `query_events(session_id=..., module="permission", only_risk=False, include_stack=True, limit=100)` 找到 `requestPermissions` 系统弹框请求事件，记录其 `id` 与 `ts_ms`（记为 T_req）。
+- 调用 `query_events(session_id=..., only_risk=False, module="", limit=200)`（或按对应敏感模块如 `location` 查询）检查 **id < T_req 或 ts_ms < T_req 且并非用户已触发业务所必需**的敏感接口调用：
+  - 若敏感接口读取发生在系统权限弹框之前，属于「未授权先读取/绕过弹框申请」高风险行为；注意：若先前无权限直接读取会失败或抛 SecurityException，也记录其调用意图。
+  - 同步检查隐私政策同意前是否申请权限（命中规则 R3「同意前申请敏感权限」）。
+
+## 3. 阶段 B：点击「不允许/拒绝」后是否偷跑
+- 在 `get_screen` 中定位「不允许 / 拒绝 / 暂不」按钮坐标，调用 `tap_screen(x=..., y=..., serial="{serial}")` 点击拒绝（若弹「不再询问」先不勾选）。
+- 继续浏览页面并静置约 15~30 秒，然后调用：
+  - `query_events(session_id=..., only_risk=False, limit=100)` 检查拒绝时间点之后是否仍反复调用被拒绝的敏感接口（如定位、通讯录、剪贴板）。
+  - 可对比 `manage_permissions(serial="{serial}", package="{package}", action="status")` 确认权限确实处于 denied 状态。
+
+## 4. 阶段 C：授权后对照测试（超范围/高频收集）
+- 通过系统弹窗允许或调用 `manage_permissions(serial="{serial}", package="{package}", action="grant", keys=[...])` 授予目标权限。
+- 在**未触发相关具体业务**的页面静置 30~60 秒，用 `query_events(session_id=..., only_risk=False, module="<对应模块>", limit=100)` 检查后台是否高频读取（结合 R4 阈值，可用 `rules_config()` 查看 `thresholds`）。
+- 调用 `get_event_detail(session_id=..., event_id=..., include_screenshot=True)` 核查关键事件的调用栈与截图，确认是 App 业务代码还是第三方 SDK 发起（看 `subject` 与 `is_third_party`）。
+
+## 5. 汇总与导出
+- 调用 `summarize_compliance_issues(session_id=..., only_risk=True)` 和 `summarize_compliance_issues(session_id=..., module="permission", only_risk=False)` 输出问题聚合、证据 URL 与整改建议。
+- 调用 `export_report(session_id=..., format="word")` 与 `export_report(session_id=..., format="excel")` 导出报告；测试结束后可调用 `manage_permissions` 恢复权限基线并 `stop_session(session_id=...)`。"""
+
+    @prompt("sdk_tracking_audit", "第三方 SDK 私自收集与高频超范围检测 SOP：静置区分 App 业务与 SDK 自启动轮询、R2/R4 阈值核查与恢复、SDK 归属聚合。")
+    def sdk_tracking_audit(package: str, serial: str = "") -> str:
+        return f"""# 第三方 SDK 私自收集与高频超范围检测 SOP（目标包名：{package}，serial="{serial}"）
+
+目标：揪出第三方 SDK 私自收集（尤其同意前初始化偷跑）与后台高频轮询行为，准确定位 SDK 归属并给出整改建议。
+
+## 1. 全模块启动会话（不预授权业务）
+- 先调用 `get_health()` 获取全部合法模块名列表。
+- 用 `manage_permissions(serial="{serial}", package="{package}", action="revoke")` 撤销非必要敏感权限（避免干扰基线，也可按需保留对照）。
+- 调用 `start_session(package="{package}", device_serial="{serial}", clear_data=True, use_modules=None)`（`use_modules=None` 即默认开启全部 12 个模块）。非 Root 无 server 环境改走 `inject_gadget` + `gadget_job_status` 或 `start_session(launch_mode="gadget")`。
+
+## 2. 静置观测：区分 App 主动业务与 SDK 自启动/轮询
+- 隐私弹窗出现后**不要点同意**，静置 15 秒：调用 `query_events(session_id=..., agreed=False, only_risk=True, limit=100)` 抓取同意前自启动行为。
+- 通过 `get_screen` 点击「同意」后**立即** `mark_agreed(session_id=..., agreed=True)`。
+- 之后**将 App 停留在首页且完全不进行任何触摸操作（静置 60 秒）**。这段时间捕获到的网络/设备信息/位置/剪贴板读取，极大概率为 SDK 自启动或后台定时轮询，而非用户触发的业务行为。
+- 再对比手动触发具体业务（如点击搜索、地图页）前后的调用差异，区分正常业务调用。
+
+## 3. 规则阈值核查与 SDK 维度过滤
+- 调用 `rules_config()`（updates 留空）查看当前 R1~R4 配置：
+  - R2「第三方SDK私自收集」默认 medium（同意前命中 R2 会升为 high）。
+  - R4「高频/超范围读取」默认 `thresholds` 如 `{{"default": 3, "clipboard": 10}}`（10 秒窗口内累计 count 超阈值触发）。
+- 如需做高频敏感度测试，可临时调用 `rules_config(updates={{"R4": {{"enabled": True, "level": "high", "thresholds": {{"default": 2}}}}}})` 后复测；**测试结束前必须调用 `rules_config(updates=<原始配置>)` 恢复原阈值与等级**，并在报告中注明测试期阈值调整。
+- 用 `query_events(session_id=..., subject="<SDK名或关键字>", only_risk=False, limit=100)` 按 `subject` 过滤特定 SDK；结合 `is_third_party=True` 与 `subject != "APP本身"` 筛选第三方行为。`subject` 是宽泛子串匹配，注意核对完整堆栈包名前缀确认归属。
+
+## 4. 取证与归属确认
+- 对疑似 SDK 私自收集事件调用 `get_event_detail(session_id=..., event_id=..., include_screenshot=True)`，查看完整 `stacks`（找到 SDK 包名如 com.amap / com.baidu / com.umeng 等）和取证截图，核对隐私政策披露清单是否包含该 SDK 与该用途。
+- 若内置 Hook 未覆盖某 SDK 私有接口，可用 `add_custom_hook(session_id=..., class_name=..., method_name=...)` 定向 Hook 后复测。
+
+## 5. 汇总 SDK 归属与导出报告
+- 调用 `summarize_compliance_issues(session_id=..., only_risk=True, max_issues=50)`：读取返回的 `top_sdks`（Top 5 第三方主体）、各 issue 的 `top_subjects` / `sdk_related` / `merged_hits`（合并调用次数）与 `recommendation`。
+- 调用 `rules_config` 确认阈值已恢复后，执行 `export_report(session_id=..., format="word")` 与 `export_report(session_id=..., format="excel")` 导出报告。"""
+
+    @prompt("non_root_injection_guide", "非 Root 真机注入选路与排障 SOP：jailed 含义、Gadget 重打包风险与限制、国产 ROM 安装确认页处理、INTERNET 权限与 409 并发说明。")
+    def non_root_injection_guide() -> str:
+        return """# 非 Root 真机注入选路与排障 SOP（CamilleLand 工具实操指南）
+
+当测试手机无 Root / 无法解锁 BL，或 Frida 注入报受限时使用本指南。核心工具：`list_devices`、`env_check`、`frida_server_status`、`control_frida_server`、`inject_gadget`、`gadget_job_status`、`start_session`、`manage_permissions`、`get_screen`、`tap_screen`。
+
+## 1. 先判状态：理解 jailed 与预检拦截
+- 调用 `env_check(serial="<设备序列号>")` 和 `frida_server_status(serial=...)`。
+- `frida_server_status` 返回的 `access`：
+  - `full`：Root frida-server 可用，直接 `control_frida_server(serial=..., action="start")` 后走普通 `start_session(package=..., launch_mode="am_attach")`。
+  - `jailed`：非 Root 受限环境（无 Root 权限运行 server 或仅 adb shell 权限受限）。此时 server 无法跨进程 attach 其他 App，普通 `start_session`（am_attach / attach / spawn）会被后端预检拦截并返回提示，不要反复重试普通模式。
+- 若手机**已 Root**但 server 未启动：直接调用 `control_frida_server(serial=..., action="start")`（会自动下载匹配本机 Frida 版本的 server 并部署，首次约 1~3 分钟），不要走 Gadget 重打包。
+
+## 2. 非 Root 普通 App：inject_gadget 重打包注入
+- 调用 `inject_gadget(serial="<序列号>", package="<包名>")`（也可传 `apk_path` 指定本地 APK；`grant_runtime_permissions=True` 可在安装后预授权运行时权限）。
+- 流程自动完成：拉取 APK → apktool 反编译 → 注入 `libfrida-gadget.so` → 重签名 → 卸载原包并安装重签包 → 自动创建 Gadget Hook 会话。
+- **重要限制与副作用（执行前向用户说明）**：
+  - 会**卸载并重装重签名 APK**，原 App 本地数据与登录态会丢失，仅用于测试机与明确授权的 App；系统应用/依赖原始签名的登录 SDK（微信/支付等）可能不可用。
+  - **加固壳（360/腾讯乐固/爱加密等）或强签名校验 App** 重打包后可能闪退或触发风控，若启动即闪退应换未加固测试包或 Root 设备。
+  - Gadget 运行要求 App 声明 `INTERNET` 权限：**CamilleLand 后端已自动往二进制 AndroidManifest.xml 补入 INTERNET 权限**，无需手工改包。
+  - **同设备并发注入会被后端以 HTTP 409 拒绝，属正常并发保护**：不要并发调用多个 `inject_gadget` 或对同一设备反复 `start_session`。
+
+## 3. 国产 ROM（ColorOS / MIUI / OriginOS 等）安装页排障
+- 安装重签 APK 时，ColorOS 等系统常弹出「安装增强防护」「深度扫描/安全检测」「风险提醒，仍然安装」等确认页，或默认阻止 USB 安装。
+- `inject_gadget` 的安装超时已放宽至 **600 秒**，不要因为 1~2 分钟没结束就中断任务；用 `gadget_job_status(job_id=..., wait_seconds=60)` 持续查看进度。
+- 出现确认页时：调用 `get_screen(serial="<序列号>", grid=True)` 查看屏幕文字与按钮位置，用 `tap_screen(x=..., y=..., serial="<序列号>")` 点击「仍然安装 / 继续安装 / 完成」。若按钮需要人脸识别/锁屏密码或脚本多次点击无效，**请人工在手机上点击确认**。
+- 若手机完全禁止 USB 安装或人工也无法安装，则改用系统自带包/可卸载预装渠道，或换用 `manage_permissions` 做无 Hook 权限测试。
+
+## 4. Gadget 重连与任务栈清理
+- `inject_gadget` 安装完成后，或后续重新调用 `start_session(package=..., device_serial="<序列号>", launch_mode="gadget")` 时：后端在 Gadget 重连前会自动执行 force-stop、同步等待进程退出并清理残留任务栈（避免冷启动恢复到非首页旧 Activity 或旧 socket 占用）。
+- 若偶发 Gadget 连接超时或 `status` 未变 running：先调用 `stop_session(session_id=...)` 清理旧会话，稍候重试 `start_session(package=..., device_serial=..., launch_mode="gadget", wait_ready_seconds=30)`；仍失败则检查 `get_screen` 看 App 是否闪退在启动页/签名校验页。
+
+## 5. 只想测权限授予/拒绝时：无需 Hook 注入
+- 若测试目标只是「权限弹窗授予/拒绝后 App 的界面表现、是否崩溃或阻断核心功能」，完全不需要 Gadget 重打包或 Frida：
+  - 直接 `manage_permissions(serial=..., package=..., action="revoke" / "grant" / "all_revoke", keys=[...])` 改变权限状态；
+  - 配合 `press_key`（如 KEYCODE_BACK 退出重进或杀进程重启后 `get_screen`）与 `tap_screen` 观察功能表现。此方式零重打包、不丢数据、不闪退。"""
 
     return srv
 

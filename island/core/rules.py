@@ -100,17 +100,17 @@ class RuleEngine:
                 total = sum(c for _, c in dq)
                 if total > threshold:
                     hits.append(self._hit("R4"))
-                    # 阶梯触发：窗口累计次数减去阈值，避免同波次连续刷屏
-                    remain = total - threshold
+                    # 阶梯触发：消费掉 threshold 次配额（仅保留超出的余量 remain），避免同波次每次后续调用都重复命中
+                    consume = threshold
                     new_dq = deque()
                     for ts, c in dq:
-                        if remain <= 0:
+                        if consume <= 0:
                             new_dq.append((ts, c))
-                        elif c > remain:
-                            new_dq.append((ts, c - remain))
-                            remain = 0
+                        elif c > consume:
+                            new_dq.append((ts, c - consume))
+                            consume = 0
                         else:
-                            remain -= c
+                            consume -= c
                     self._windows[key] = new_dq
 
             return hits

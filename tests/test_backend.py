@@ -101,6 +101,11 @@ class TestRuleEngine(unittest.TestCase):
         self.assertNotIn("R4", self.ids(self.engine.evaluate(clip, True)))
         self.assertIn("R4", self.ids(self.engine.evaluate(clip, True)))
 
+        # 阶梯触发不刷屏：阈值 3（total > 3 触发）时连续 8 次应在第 4、7 次命中，期间不重复刷屏
+        fresh_engine = RuleEngine()
+        seq = ["R4" in self.ids(fresh_engine.evaluate(ev, True)) for _ in range(8)]
+        self.assertEqual(seq, [False, False, False, True, False, False, True, False])
+
     def test_update_config_disables_rule(self):
         cfg = default_rule_config()
         cfg["R1"]["enabled"] = False
@@ -216,20 +221,37 @@ class TestDemoSessionAndReport(unittest.TestCase):
         sess = DemoSession(sid, "com.example.demo", {}, {
             "on_event": on_event, "on_status": on_status,
         }, self.storage, matcher, rule_engine=RuleEngine())
+        def wait_for(cond, timeout=8.0, interval=0.1):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                if cond():
+                    return True
+                time.sleep(interval)
+            return cond()
+
         sess.start()
         try:
             self.assertEqual(sess.get_state()["status"], "running")
             self.assertEqual(sess.get_state()["mode"], "demo")
-            time.sleep(3.2)
-            with lock:
-                self.assertGreaterEqual(len(events), 2, "同意前应在3秒内产生多条事件")
+
+            def pre_ready():
+                with lock:
+                    return len([e for e in events if not e["agreed"]]) >= 2
+
+            self.assertTrue(wait_for(pre_ready, timeout=8.0), "同意前应在超时前产生至少2条事件")
             res_agree = sess.set_agreed(True)
             self.assertTrue(res_agree["agreed"])
             self.assertIsNotNone(res_agree["t0_ts_ms"])
-            time.sleep(2.5)
 
-            pre_events = [e for e in events if not e["agreed"]]
-            post_events = [e for e in events if e["agreed"]]
+            def post_ready():
+                with lock:
+                    return len([e for e in events if e["agreed"]]) >= 2
+
+            self.assertTrue(wait_for(post_ready, timeout=8.0), "同意后应在超时前产生至少2条事件")
+
+            with lock:
+                pre_events = [e for e in events if not e["agreed"]]
+                post_events = [e for e in events if e["agreed"]]
             self.assertTrue(pre_events)
             self.assertTrue(post_events)
             # 同意后不再命中 R1 / R3
