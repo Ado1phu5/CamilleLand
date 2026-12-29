@@ -30,6 +30,7 @@ CamilleLand 将 Camille 的 Frida 敏感接口 Hook 能力与现代化的 Web �
 - **权限预授权与无线调试工具箱**：
   - **权限预授权（免 Root）**：通过 `pm grant/revoke` 管理定位、相机、麦克风、通讯录、电话、存储等 9 类敏感运行时权限，支持一键全授/全撤，方便对照测试「授权后超范围收集」「拒绝权限后是否偷跑」。
   - **无线调试 / Shizuku**：支持 `adb connect` 无线连接、`adb pair` 配对码配对、USB 切换 `tcpip` 网络监听；提供 Shizuku 安装/服务/`rish` 状态检测及能力边界说明。
+- **内置 MCP Server（AI Agent 自动检测）**：提供 24 个 MCP 工具（stdio / Streamable HTTP，兼容 mcp 1.x / 2.x），支持多模态截图+坐标网格看屏点击、事件过滤分页、自动拉起后端，可直接接入 WorkBuddy / Claude Desktop 自动跑隐私合规检测闭环（见下文「MCP 接入」）。
 
 ## 环境要求
 
@@ -114,6 +115,82 @@ npm install
 npm run build   # 使用 esbuild 将 frida-java-bridge 内联打包为 agent.bundle.js
 ```
 
+## MCP 接入（AI Agent 自动隐私合规检测）
+
+CamilleLand 内置标准 **MCP Server**（`island/mcp_server.py`），可直接挂载到 **WorkBuddy / Claude Desktop / Cursor** 等支持 MCP 的 AI 客户端，让多模态模型自主完成「环境预检 → 拉起 server / Gadget 注入 → 开会话 → 截图看屏点击 → T0 同意标记 → 拉取违规事件 → 动态加自定义 Hook 复验 → 导出 Word/Excel」全流程闭环。
+
+### 设计要点
+
+- **薄封装解耦**：MCP 进程通过本机 HTTP（`httpx`，强制绕过系统/环境代理）调用后端 FastAPI，与 Web GUI 共用同一后端，不额外占用 Frida 会话状态。
+- **开箱即用、自动拉起后端**：默认 `stdio` 传输。若本机 `127.0.0.1:18765` 后端未启动，首次调用会自动在后台静默拉起无头后端（日志写入 `data/logs/mcp_autostart_backend.log`，不打开浏览器、不污染 stdio；可用 `CAMILLE_MCP_AUTOSTART=0` 关闭）。
+- **多模态看屏闭环**：`get_screen` 直接返回图片内容给模型查看，支持叠加带像素坐标的参考网格（`grid=true`），配合 `tap_screen` / `press_key` 自动点隐私弹窗「同意/拒绝」。
+- **上下文友好**：`query_events` 支持 `only_risk`、`verdict_level`、`subject`、`agreed`（同意前后）、`module` 组合过滤；默认精简模式截断长参数、调用栈只保留前 5 行（`stack_top`），`last_id` 游标分页，避免几千条堆栈撑爆模型上下文。
+- **状态就绪反馈与长任务轮询**：`start_session` 会等待会话进入 `running` 或明确报错（含 `state.error` 原因）再返回；`inject_gadget` 搭配 `gadget_job_status(wait_seconds=60)` 可在一次调用内阻塞等待重打包完成并直接拿到 `session_id`。
+- **清晰的工具级错误**：后端 400/404/500 详情与参数校验错误通过 MCP `isError=true` 原样返回给模型，便于 AI 自我修正（兼容 `mcp` 1.x `FastMCP` 与 2.x `MCPServer`）。
+- **安全边界**：默认仅通过 stdio 本机通信；HTTP 模式默认只绑定 `127.0.0.1` 且**未内置身份鉴权**，切勿暴露到公网或不可信网络。`inject_gadget`（会卸载重装重签名包）与 `add_custom_hook`（Hook 任意 Java 方法）仅限授权测试使用。
+
+### 配置方式（stdio，推荐）
+
+先安装依赖：`pip install -r requirements.txt`（已包含 `mcp>=1.9,<3`、`httpx`、`Pillow`）。
+
+在 WorkBuddy 的 `~/.workbuddy/mcp.json` 或 Claude Desktop 的 `claude_desktop_config.json` 的 `mcpServers` 中新增：
+
+```json
+{
+  "mcpServers": {
+    "camilleland": {
+      "command": "python",
+      "args": ["D:/tools/camille-island/island/mcp_server.py"],
+      "env": {
+        "CAMILLE_BASE_URL": "http://127.0.0.1:18765",
+        "CAMILLE_MCP_AUTOSTART": "1"
+      }
+    }
+  }
+}
+```
+
+> - `args` 建议写 `island/mcp_server.py` 的**绝对路径**，这样客户端无需配置 `cwd` 即可直接运行；也可在仓库根目录下用 `"args": ["-m", "island.mcp_server"]`。
+> - Windows 上若客户端 PATH 中找不到 `python`，建议将 `command` 写成本机 Python 解释器的完整路径（如 `C:\\Python311\\python.exe`）。
+> - 环境变量：`CAMILLE_BASE_URL`（后端地址，默认 `http://127.0.0.1:18765`）；`CAMILLE_MCP_AUTOSTART`（后端未运行时自动拉起本机后端，`1` 开 / `0` 关）。
+
+### Streamable HTTP 模式（可选）
+
+```bash
+python island/mcp_server.py --transport streamable-http --host 127.0.0.1 --port 18766
+```
+
+客户端连接地址：`http://127.0.0.1:18766/mcp`。
+
+### 24 个 MCP 工具一览
+
+| 分组 | 工具名 | 说明 |
+| --- | --- | --- |
+| 环境与设备 | `get_health` | 后端健康、Frida 版本、设备数与 12 模块目录 |
+| | `list_devices` | 列出 ADB 设备 |
+| | `env_check` | 注入环境预检（Root/ABI/SELinux/server）与整改建议 |
+| | `frida_server_status` | 查询 server 真实状态（`access=full/jailed`） |
+| | `control_frida_server` | 启动（自动下载部署对齐版本）或停止 frida-server |
+| | `wireless_adb` | 无线调试 `connect` / `pair` / `tcpip` |
+| 应用与注入 | `list_packages` | 第三方包名列表，支持关键字过滤与条数上限 |
+| | `manage_permissions` | 权限状态查询、`grant` / `revoke` / 全授 / 全撤（免 Root） |
+| | `inject_gadget` | 非 Root 免 server 重打包注入（自动建 Gadget 会话） |
+| | `gadget_job_status` | Gadget 任务状态，支持阻塞等待至完成并返回 `session_id` |
+| 会话与规则 | `start_session` | 创建 Hook 会话（`am_attach`/`attach`/`spawn`，支持 `clear_data` 与预选模块）并等待就绪 |
+| | `get_session` | 会话详情、统计与 T0 时间轴 markers |
+| | `list_sessions` | 最近会话概要列表 |
+| | `stop_session` | 停止会话并落盘取证数据 |
+| | `mark_agreed` | 标记隐私政策同意/重置 T0（同意前 vs 同意后切分） |
+| | `set_session_modules` | 运行时模块热开关（单个或批量） |
+| | `rules_config` | 查看或部分更新 R1~R4 合规规则阈值与等级 |
+| 屏幕交互 | `get_screen` | 实时截屏（返回图片 + 尺寸 + 可选坐标网格） |
+| | `tap_screen` | 按像素坐标模拟点击 |
+| | `press_key` | 模拟返回/Home/多任务等按键 |
+| 事件与 Hook | `query_events` | 多条件过滤 + 摘要/精简事件流 + 游标分页 |
+| | `get_event_detail` | 单条事件完整调用栈 + 取证截图图片返回 |
+| | `add_custom_hook` | 动态下发自定义 Java 方法 Hook（自动开启 custom 模块并持久化） |
+| 报告 | `export_report` | 导出 Word / Excel 报告并返回本地文件路径 |
+
 ## 目录结构
 
 ```text
@@ -124,11 +201,12 @@ npm run build   # 使用 esbuild 将 frida-java-bridge 内联打包为 agent.bun
 ├── island/                     # Python 后端与核心引擎
 │   ├── agent/                  # agent.js（16.x 原生桥）+ agent.bundle.js（17+ 内嵌 Java 桥）与构建配置
 │   ├── core/                   # 会话管理、gadget.py 重打包注入、规则引擎、SDK 匹配、取证与报告
-│   └── server/                 # FastAPI REST + WebSocket 服务
+│   ├── server/                 # FastAPI REST + WebSocket 服务
+│   └── mcp_server.py           # MCP Server（stdio / Streamable HTTP，兼容 mcp 1.x / 2.x）
 ├── web/                        # Vue 3 + Vite 前端源码
 ├── utlis/sdk.json              # 第三方 SDK 识别规则库（源自上游 Camille）
 ├── camille.py / script.js      # 保留的原版命令行程序（基于 Frida 16.x 内置 Java 桥，若在 17.x 下使用请用 Frida 17 REPL）
-└── tests/                      # 单元测试（后端核心、预检拦截、Gadget 插桩与权限逻辑）
+└── tests/                      # 单元测试（后端核心、预检拦截、Gadget 插桩与权限逻辑、MCP 工具层）
 ```
 
 运行单元测试（均不需要真机）：
@@ -137,6 +215,7 @@ npm run build   # 使用 esbuild 将 frida-java-bridge 内联打包为 agent.bun
 python tests/test_backend.py
 python tests/test_precheck.py
 python tests/test_gadget_and_tools.py
+python tests/test_mcp.py
 ```
 
 ## 原版 Camille 说明
