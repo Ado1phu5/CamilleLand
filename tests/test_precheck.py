@@ -1,5 +1,11 @@
 import sys
 import pathlib
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 import unittest
 from unittest.mock import patch, MagicMock
 
