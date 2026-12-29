@@ -34,6 +34,15 @@ export const post = (url, body = {}) => request('POST', url, body)
 export const put = (url, body = {}) => request('PUT', url, body)
 export const del = (url) => request('DELETE', url)
 
+export async function upload(url, file) {
+  const fd = new FormData()
+  fd.append('file', file)
+  const res = await fetch(url, { method: 'POST', body: fd })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.detail || `上传失败 (HTTP ${res.status})`)
+  return data
+}
+
 export function wsUrl(path) {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   return `${proto}//${window.location.host}${path}`

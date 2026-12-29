@@ -1,8 +1,9 @@
-# Frida 绑定（设备端 frida-server 需与主版本一致，推荐 16.x，避开 17 移除内置 Java bridge 的影响）
-frida==16.5.9
+# Frida 绑定（支持 16.x 与 17.x；17.x 自动加载内嵌 Java 桥的 agent.bundle.js，服务端 frida-server 版本会自动对齐）
+frida>=16.5,<18
 
 # Web 后端与实时通信
 fastapi>=0.110
+python-multipart>=0.0.9
 uvicorn[standard]>=0.27
 websockets>=12.0
 

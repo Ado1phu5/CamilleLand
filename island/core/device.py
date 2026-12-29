@@ -109,28 +109,75 @@ def _run_adb_retry(args: list[str], serial: str | None = None, timeout: float = 
 _SU_MODE_CACHE = {}
 
 
-def _run_su(serial: str | None, inner_cmd: str, timeout: float = 8.0) -> str:
-    """以 root 执行 shell 脚本：兼容 Magisk su 与 adb root（shell 本身即 uid=0）两种环境，抗闪断。"""
-    key = serial or "__default__"
-    mode = _SU_MODE_CACHE.get(key)
-    if mode is None:
-        try:
-            plain_id = _text(_run_adb(["shell", "id"], serial=serial, timeout=4))
-            mode = "plain" if "uid=0" in plain_id else "su"
-        except Exception:
-            mode = "su"
-        _SU_MODE_CACHE[key] = mode
+def _run_adb_stdin(adb_shell_args: list[str], script: str, serial: str | None = None, timeout: float = 8.0) -> str:
+    """把脚本内容经 stdin 传给远端解释器执行，彻底避免 Windows adb 二次拼接吞引号问题。"""
+    cmd = ["adb"]
+    if serial:
+        cmd += ["-s", str(serial)]
+    cmd += list(adb_shell_args)
+    proc = subprocess.run(
+        cmd,
+        input=script.encode("utf-8"),
+        capture_output=True,
+        timeout=timeout,
+        shell=False,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(err or "adb shell failed")
+    return _text(proc.stdout or b"")
 
-    if mode == "plain":
+
+_SU_CANDIDATES = [
+    ("adb_root_shell", ["shell", "sh"]),
+    ("magisk_su", ["shell", "su", "-c", "sh"]),
+    ("toybox_su0", ["shell", "su", "0", "sh"]),
+]
+
+
+def _detect_root_mode(serial: str | None) -> tuple[str, list[str]] | None:
+    for label, shell_args in _SU_CANDIDATES:
         try:
-            out = _run_adb_retry(["shell", "sh -c " + shlex.quote(inner_cmd)], serial=serial, timeout=timeout)
-            return _text(out)
+            out = _run_adb_stdin(shell_args, "id\n", serial=serial, timeout=4)
+            if "uid=0" in out:
+                return label, shell_args
         except Exception:
-            # 状态可能已变化，回退 su 模式再试
-            out = _run_adb_retry(["shell", "su -c " + shlex.quote(inner_cmd)], serial=serial, timeout=timeout)
-            _SU_MODE_CACHE[key] = "su"
-            return _text(out)
-    return _text(_run_adb_retry(["shell", "su -c " + shlex.quote(inner_cmd)], serial=serial, timeout=timeout))
+            continue
+    return None
+
+
+def _run_su(serial: str | None, inner_cmd: str, timeout: float = 8.0) -> str:
+    """以 root 执行 shell 脚本：经 stdin 送入 sh，自动兼容 adbd root / Magisk su / toybox su 0。"""
+    key = serial or "__default__"
+    cached = _SU_MODE_CACHE.get(key)
+    candidates = []
+    if isinstance(cached, (list, tuple)) and len(cached) == 2:
+        candidates.append((cached[0], list(cached[1])))
+    for item in _SU_CANDIDATES:
+        if not any(list(c[1]) == list(item[1]) for c in candidates):
+            candidates.append(item)
+
+    wrapped = f"(\n{inner_cmd}\n)\n__rc=$?\necho __CAMILLE_RC__${{__rc}}\n"
+    last_err = None
+    for label, shell_args in candidates:
+        try:
+            out = _run_adb_stdin(shell_args, wrapped, serial=serial, timeout=timeout)
+        except Exception as e:
+            last_err = e
+            continue
+        marker_idx = out.rfind("__CAMILLE_RC__")
+        if marker_idx == -1:
+            # 解释器/su 层报错（例如 su 不支持 -c），未执行脚本
+            last_err = RuntimeError(f"{out[-200:]}".strip() or "root shell 未返回执行标记")
+            continue
+        rc_str = out[marker_idx + len("__CAMILLE_RC__"):].strip().splitlines()[0].strip() if out[marker_idx + len("__CAMILLE_RC__"):].strip() else "0"
+        body = out[:marker_idx]
+        _SU_MODE_CACHE[key] = (label, shell_args)
+        # 返回输出文本（保持与历史一致；命令内部非零退出由具体调用方通过输出标记判断）
+        return body
+    _SU_MODE_CACHE.pop(key, None)
+    raise RuntimeError(str(last_err) if last_err else "无法以 root 执行命令")
 
 
 def check_device_readiness(serial: str | None = None, try_adb_root: bool = False) -> dict:
@@ -543,3 +590,206 @@ def check_env(serial: str | None = None, host: str | None = None) -> dict:
         "frida_ok": frida_ok,
         "message": msg,
     }
+
+
+# ==================== 无线调试 / Shizuku / 运行时权限辅助 ====================
+
+def _adb_client_cmd(args: list[str], timeout: float = 12.0) -> tuple[int, str, str]:
+    r = subprocess.run(["adb"] + list(args), capture_output=True, timeout=timeout, creationflags=CREATE_NO_WINDOW)
+    return r.returncode, _text(r.stdout), _text(r.stderr)
+
+
+def wireless_adb(action: str, address: str = "", code: str = "", serial: str | None = None) -> dict:
+    """无线调试连接管理：connect / pair / tcpip。"""
+    action = (action or "connect").lower()
+    if action == "connect":
+        addr = address.strip()
+        if not addr:
+            return {"ok": False, "message": "请填写无线调试地址（格式 IP:端口）"}
+        if ":" not in addr:
+            addr = f"{addr}:5555"
+        rc, out, err = _adb_client_cmd(["connect", addr], timeout=12)
+        msg = (out + " " + err).strip()
+        if rc == 0 and ("connected to" in msg.lower() and "unable" not in msg.lower() and "failed" not in msg.lower()):
+            return {"ok": True, "serial": addr, "message": f"已连接到 {addr}"}
+        return {"ok": False, "message": f"连接失败：{msg}（请确认端口为「无线调试」当前连接端口而非配对端口）"}
+
+    if action == "pair":
+        addr = address.strip()
+        if not addr or not code.strip():
+            return {"ok": False, "message": "配对需要填写 IP:端口（无线调试页“使用配对码配对设备”里的端口）和 6 位配对码"}
+        rc, out, err = _adb_client_cmd(["pair", addr, code.strip()], timeout=15)
+        msg = (out + " " + err).strip()
+        if rc == 0 and "success" in msg.lower() or "successfully paired" in msg.lower():
+            return {"ok": True, "message": f"配对成功：{msg}"}
+        return {"ok": False, "message": f"配对失败：{msg}"}
+
+    if action == "tcpip":
+        port = 5555
+        try:
+            _run_adb(["tcpip", str(port)], serial=serial, timeout=12)
+            time.sleep(2)
+            ip = ""
+            try:
+                ip_out = _text(_run_adb(["shell", "ip", "-f", "inet", "addr", "show", "wlan0"], serial=serial, timeout=5))
+                m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", ip_out)
+                if m:
+                    ip = m.group(1)
+            except Exception:
+                pass
+            new_addr = f"{ip}:{port}" if ip else ""
+            return {"ok": True, "address": new_addr, "message": f"已切换 ADB 网络监听端口 {port}" + (f"，可无线连接 {new_addr}" if new_addr else "，请查看手机 Wi-Fi IP 后用 IP:5555 连接")}
+        except Exception as e:
+            return {"ok": False, "message": f"切换 tcpip 失败：{e}"}
+    return {"ok": False, "message": f"不支持的操作：{action}"}
+
+
+SHIZUKU_PKG = "moe.shizuku.privileged.api"
+
+
+def shizuku_status(serial: str | None = None) -> dict:
+    """只读检测 Shizuku 安装、服务进程与 rish 可执行状态。"""
+    res = {"installed": False, "running": False, "pid": "", "rish_path": "", "rish_uid": "", "note": ""}
+    try:
+        pm_out = _text(_run_adb(["shell", "pm", "path", SHIZUKU_PKG], serial=serial, timeout=6))
+        res["installed"] = "package:" in pm_out
+    except Exception as e:
+        res["note"] = f"ADB 读取异常：{e}"
+        return res
+    if not res["installed"]:
+        res["note"] = "设备未安装 Shizuku（moe.shizuku.privileged.api）"
+        return res
+    try:
+        pid = _text(_run_adb(["shell", "pidof", SHIZUKU_PKG], serial=serial, timeout=5)).strip()
+        if not pid:
+            ps_out = _text(_run_adb(["shell", "ps", "-A"], serial=serial, timeout=6))
+            for ln in ps_out.splitlines():
+                if "shizuku" in ln.lower():
+                    parts = ln.split()
+                    for p in parts[1:4]:
+                        if p.isdigit():
+                            pid = p
+                            break
+                    if pid:
+                        break
+        res["running"] = bool(pid)
+        res["pid"] = pid
+    except Exception:
+        pass
+
+    for rp in ("/data/local/tmp/rish", "/sdcard/Android/data/moe.shizuku.privileged.api/start.sh"):
+        try:
+            chk = _text(_run_adb(["shell", "ls", rp], serial=serial, timeout=4))
+            if rp in chk:
+                res["rish_path"] = rp
+                break
+        except Exception:
+            continue
+
+    if res["rish_path"] and res["rish_path"].endswith("rish"):
+        try:
+            uid_out = _text(_run_adb(["shell", f"RISH_APPLICATION_ID=com.android.shell sh {res['rish_path']} -c id"], serial=serial, timeout=6))
+            m = re.search(r"uid=\d+\([^)]+\)", uid_out)
+            if m:
+                res["rish_uid"] = m.group(0)
+        except Exception:
+            pass
+
+    res["note"] = (
+        "Shizuku 权限身份为 shell(UID 2000) 时，可在正式版 Android 上执行免 root 授权、启动应用等操作；"
+        "但受 Android SELinux 限制无法直接跨应用 ptrace 注入普通 App，跨应用注入请用「一键 Gadget 注入」。"
+    )
+    return res
+
+
+# 隐私合规测试常用运行时权限分组
+MANAGED_PERMISSIONS = [
+    {"key": "location", "label": "定位（精确/模糊）", "perms": ["android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION"]},
+    {"key": "camera", "label": "相机", "perms": ["android.permission.CAMERA"]},
+    {"key": "mic", "label": "麦克风/录音", "perms": ["android.permission.RECORD_AUDIO"]},
+    {"key": "contacts", "label": "通讯录读写", "perms": ["android.permission.READ_CONTACTS", "android.permission.WRITE_CONTACTS"]},
+    {"key": "phone", "label": "电话与设备标识", "perms": ["android.permission.READ_PHONE_STATE", "android.permission.READ_PHONE_NUMBERS"]},
+    {"key": "sms", "label": "短信读取", "perms": ["android.permission.READ_SMS"]},
+    {"key": "storage", "label": "存储与媒体读写", "perms": ["android.permission.READ_EXTERNAL_STORAGE", "android.permission.WRITE_EXTERNAL_STORAGE", "android.permission.READ_MEDIA_IMAGES", "android.permission.READ_MEDIA_VIDEO"]},
+    {"key": "calendar", "label": "日历读写", "perms": ["android.permission.READ_CALENDAR", "android.permission.WRITE_CALENDAR"]},
+    {"key": "notify", "label": "通知（Android 13+）", "perms": ["android.permission.POST_NOTIFICATIONS"]},
+]
+
+
+def _query_granted_perms(serial: str | None, package: str) -> dict[str, bool]:
+    granted = {}
+    try:
+        out = _text(_run_adb(["shell", "dumpsys", "package", package], serial=serial, timeout=10))
+        for ln in out.splitlines():
+            s = ln.strip()
+            if s.startswith("android.permission.") and "granted=" in s:
+                pname = s.split(":", 1)[0]
+                granted[pname] = "granted=true" in s
+    except Exception:
+        pass
+    return granted
+
+
+def manage_permissions(serial: str | None, package: str, action: str, keys: list[str] | None = None) -> dict:
+    """免 root（adb shell 身份）批量授予/撤销常用运行时权限。"""
+    if not package or not package.strip():
+        return {"ok": False, "message": "请填写目标应用包名"}
+    package = package.strip()
+    if str(package).isdigit():
+        return {"ok": False, "message": "权限预授权请填写应用包名而非 PID"}
+
+    selected = []
+    keys = keys or []
+    for g in MANAGED_PERMISSIONS:
+        if not keys or "all" in keys or g["key"] in keys:
+            selected.extend(g["perms"])
+    if action == "all_grant":
+        selected = [p for g in MANAGED_PERMISSIONS for p in g["perms"]]
+    elif action == "all_revoke":
+        selected = [p for g in MANAGED_PERMISSIONS for p in g["perms"]]
+
+    grant_mode = action in ("grant", "all_grant")
+    granted_before = _query_granted_perms(serial, package)
+    results = []
+    for perm in dict.fromkeys(selected):
+        cmd = ["shell", "pm", "grant" if grant_mode else "revoke", package, perm]
+        ok, detail = True, ""
+        try:
+            out = _text(_run_adb(cmd, serial=serial, timeout=8))
+            if "Exception" in out or "SecurityException" in out:
+                ok, detail = False, out.strip()[:160]
+            elif "not a changeable permission type" in out or "Unknown permission" in out or "unknown permission" in out.lower():
+                ok, detail = False, "该权限在当前 Android 版本或该应用 targetSdk 下不适用"
+        except Exception as e:
+            ok, detail = False, str(e)[:160]
+        if ok and grant_mode:
+            granted_before[perm] = True
+        elif ok and not grant_mode:
+            granted_before[perm] = False
+        results.append({"permission": perm, "ok": ok, "detail": detail})
+
+    granted_now = _query_granted_perms(serial, package)
+    items = []
+    for g in MANAGED_PERMISSIONS:
+        states = [granted_now.get(p, granted_before.get(p, False)) for p in g["perms"]]
+        items.append({"key": g["key"], "label": g["label"], "granted": bool(states) and all(states), "perms": g["perms"]})
+    ok_cnt = sum(1 for r in results if r["ok"])
+    return {
+        "ok": ok_cnt > 0 or not results,
+        "action": action,
+        "package": package,
+        "succeeded": ok_cnt,
+        "total": len(results),
+        "results": results,
+        "items": items,
+        "note": "pm revoke 撤销权限时系统可能重启目标应用进程，属正常现象。",
+    }
+
+
+def get_permission_state(serial: str | None, package: str) -> dict:
+    granted_now = _query_granted_perms(serial, package)
+    items = []
+    for g in MANAGED_PERMISSIONS:
+        states = [granted_now.get(p, False) for p in g["perms"]]
+        items.append({"key": g["key"], "label": g["label"], "granted": bool(states) and all(states)})
+    return {"package": package, "items": items}

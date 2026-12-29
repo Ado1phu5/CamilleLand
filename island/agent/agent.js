@@ -21,9 +21,40 @@ var g_installedCustomKeys = {};
 var g_pendingAlerts = {};
 var g_bypassInstalled = false;
 
+// Frida 16 / 17 兼容辅助：Frida 17 移除了静态 Module.findExportByName 与 Memory.read/writeUtf8String
+function findExportCompat(moduleName, exportName) {
+    try {
+        if (typeof Process !== 'undefined' && Process.getModuleByName) {
+            var m = Process.getModuleByName(moduleName);
+            if (m && m.findExportByName) return m.findExportByName(exportName);
+        }
+    } catch (e) {}
+    try {
+        if (typeof Module !== 'undefined' && Module.findExportByName) {
+            return Module.findExportByName(moduleName, exportName);
+        }
+    } catch (e) {}
+    return null;
+}
+
+function ptrReadUtf8(ptrVal) {
+    try {
+        if (ptrVal && typeof ptrVal.readUtf8String === 'function') return ptrVal.readUtf8String();
+    } catch (e) {}
+    try { return Memory.readUtf8String(ptrVal); } catch (e) {}
+    return null;
+}
+
+function ptrWriteUtf8(ptrVal, text) {
+    try {
+        if (ptrVal && typeof ptrVal.writeUtf8String === 'function') { ptrVal.writeUtf8String(text); return; }
+    } catch (e) {}
+    try { Memory.writeUtf8String(ptrVal, text); } catch (e) {}
+}
+
 // 绕过TracerPid检测（默认关闭，由 init 的 bypass_tracerpid 开关控制）
 var ByPassTracerPid = function () {
-    var fgetsPtr = Module.findExportByName('libc.so', 'fgets');
+    var fgetsPtr = findExportCompat('libc.so', 'fgets');
     if (!fgetsPtr) {
         console.log('[camille] fgets not found, skip ByPassTracerPid');
         return;
@@ -31,9 +62,9 @@ var ByPassTracerPid = function () {
     var fgets = new NativeFunction(fgetsPtr, 'pointer', ['pointer', 'int', 'pointer']);
     Interceptor.replace(fgetsPtr, new NativeCallback(function (buffer, size, fp) {
         var retval = fgets(buffer, size, fp);
-        var bufstr = Memory.readUtf8String(buffer);
+        var bufstr = ptrReadUtf8(buffer);
         if (bufstr && bufstr.indexOf('TracerPid:') > -1) {
-            Memory.writeUtf8String(buffer, 'TracerPid:\t0');
+            ptrWriteUtf8(buffer, 'TracerPid:\t0');
         }
         return retval;
     }, 'pointer', ['pointer', 'int', 'pointer']));

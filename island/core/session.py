@@ -3,6 +3,7 @@
 import copy
 import threading
 import time
+from pathlib import Path
 import traceback
 
 from .device import _run_adb
@@ -419,6 +420,13 @@ class HookSession(BaseSession):
                 except Exception:
                     pass
                 self._frida_session = None
+        local_port = getattr(self, "_gadget_local_port", None)
+        if local_port:
+            try:
+                _run_adb(["forward", "--remove", f"tcp:{local_port}"], serial=self.options.get("device_serial"), timeout=5)
+            except Exception:
+                pass
+            self._gadget_local_port = None
 
     def _post(self, obj: dict) -> None:
         with self._script_lock:
@@ -581,38 +589,127 @@ class HookSession(BaseSession):
             time.sleep(0.05)
         raise RuntimeError(f"拉起 {pkg} 后 15 秒内未发现进程（启动组件 {comp}），请检查包名或应用是否被系统拦截")
 
-    def _run(self) -> None:
-        import frida
-
-        script_path = PROJECT_ROOT / "island" / "agent" / "agent.js"
-        if not script_path.is_file():
-            raise RuntimeError(f"未找到注入脚本 {script_path}")
-
-        # 按需截图：不再启动常驻盲抓线程，仅在违规事件发生时且帧过旧（>2.5s）才抓一张
-
-        host = self.options.get("host")
-        serial = self.options.get("device_serial")
-        if host:
-            self._device = frida.get_device_manager().add_remote_device(host)
-        elif serial:
-            self._device = frida.get_device(serial, timeout=5)
-        else:
-            self._device = frida.get_usb_device(timeout=5)
-
-        # 预检：拒绝非 root 的 jailed ADB 模拟模式（能枚举进程但无法注入，避免无效冷启动目标 App）
+    def _pick_script_path(self, frida_mod) -> Path:
+        """Frida 17+ 不内置 Java bridge，改用预编译内嵌 frida-java-bridge 的 agent.bundle.js；16.x 用原生 agent.js。"""
+        custom = self.options.get("agent_script")
+        if custom:
+            p = Path(str(custom))
+            if not p.is_absolute():
+                p = PROJECT_ROOT / p
+            return p
         try:
-            _params = self._device.query_system_parameters() or {}
-            if _params.get("access") == "jailed":
-                raise RuntimeError(
-                    "JAILED_MODE: 当前设备处于非 Root 受限模式（未运行 root 版 frida-server），仅能枚举进程但无法注入应用。"
-                    "请换用已 Root（Magisk）并运行 frida-server 的设备；非 Root 真机需对目标 App 使用 frida-gadget 重打包注入。"
-                )
-        except RuntimeError as e:
-            if "JAILED_MODE:" in str(e):
-                raise
+            major = int(str(getattr(frida_mod, "__version__", "16.0.0")).split(".")[0])
+        except Exception:
+            major = 16
+        agent_dir = PROJECT_ROOT / "island" / "agent"
+        if major >= 17 and (agent_dir / "agent.bundle.js").is_file():
+            return agent_dir / "agent.bundle.js"
+        if (agent_dir / "agent.js").is_file():
+            return agent_dir / "agent.js"
+        return agent_dir / "agent.bundle.js"
+
+    def _connect_gadget_device(self, frida_mod, serial):
+        """Gadget 模式：通过 adb forward 将手机本地 127.0.0.1:27042 映射到宿主机独立端口后走 remote device 连接。"""
+        local_port = int(self.options.get("gadget_local_port") or 27043)
+        gadget_port = int(self.options.get("gadget_port") or 27042)
+        if serial:
+            _run_adb(["forward", f"tcp:{local_port}", f"tcp:{gadget_port}"], serial=serial, timeout=8)
+            addr = f"127.0.0.1:{local_port}"
+            self._device = frida_mod.get_device_manager().add_remote_device(addr)
+        else:
+            host = self.options.get("gadget_host") or "127.0.0.1:27042"
+            addr = host
+            self._device = frida_mod.get_device_manager().add_remote_device(addr)
+        return addr
+
+    def _setup_gadget_device(self, frida_mod, serial):
+        """Gadget 模式：配置 adb forward、冷启动 App（若 on_load=wait 会阻塞在 loadLibrary 等连接）并连接 remote device。"""
+        import socket
+
+        gadget_port = int(self.options.get("gadget_port") or 27042)
+        local_port = int(self.options.get("gadget_local_port") or 0)
+        if local_port <= 0:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                local_port = s.getsockname()[1]
+        self._gadget_local_port = local_port
+
+        if self.options.get("clear_data") and not str(self.package).isdigit():
+            _run_adb(["shell", "am", "force-stop", str(self.package)], serial=serial, timeout=8)
+            _run_adb(["shell", "pm", "clear", str(self.package)], serial=serial, timeout=15)
+            self._emit_marker("note", "已清除应用数据复现首启状态")
+
+        # 先启动 App，再建立端口转发（App 进程启动后 Gadget 内部会立即监听本地 127.0.0.1:gadget_port）
+        if serial:
+            _run_adb(["shell", "am", "force-stop", str(self.package)], serial=serial, timeout=8)
+
+        comp = f"{self.package}/.MainActivity"
+        try:
+            raw = _run_adb(
+                ["shell", "cmd", "package", "resolve-activity", "--brief", "-c", "android.intent.category.LAUNCHER", str(self.package)],
+                serial=serial, timeout=6,
+            ).decode("utf-8", "ignore")
+            lines = [ln.strip() for ln in raw.splitlines() if "/" in ln]
+            if lines:
+                comp = lines[-1]
         except Exception:
             pass
 
+        if serial:
+            threading.Thread(
+                target=lambda: _run_adb(["shell", "am", "start", "-n", comp], serial=serial, timeout=20),
+                daemon=True,
+            ).start()
+
+        if serial:
+            _run_adb(["forward", f"tcp:{local_port}", f"tcp:{gadget_port}"], serial=serial, timeout=8)
+            addr = f"127.0.0.1:{local_port}"
+        else:
+            addr = self.options.get("gadget_host") or f"127.0.0.1:{gadget_port}"
+        self._emit_marker("note", f"Gadget 模式：adb forward {addr} -> tcp:{gadget_port}，连接 Gadget ...")
+
+        dev = frida_mod.get_device_manager().add_remote_device(addr)
+        deadline = time.time() + 25
+        last_err = None
+        while time.time() < deadline and not self._stop_event.is_set():
+            try:
+                dev.enumerate_processes()
+                self._device = dev
+                # 找宿主进程 PID：Gadget 模式进程名通常显示为 Gadget 或应用名
+                pid = None
+                try:
+                    pid_out = _run_adb(["shell", "pidof", str(self.package)], serial=serial, timeout=3).decode("utf-8", "ignore").strip() if serial else ""
+                    toks = [int(t) for t in pid_out.split() if t.isdigit()]
+                    if toks:
+                        pid = toks[0]
+                except Exception:
+                    pass
+                if pid:
+                    self._pid = int(pid)
+                    self._frida_session = dev.attach(int(self._pid))
+                    self._emit_marker("note", f"已成功连接进程内 Gadget（PID={self._pid}）")
+                    return
+                # 退化：按应用名或 Gadget 关键字 attach
+                for p in dev.enumerate_processes():
+                    if p.name in ("Gadget", str(self.package)) or str(self.package) in p.name:
+                        self._pid = int(p.pid)
+                        self._frida_session = dev.attach(int(self._pid))
+                        self._emit_marker("note", f"已连接 Gadget 进程 {p.name}（PID={self._pid}）")
+                        return
+            except Exception as e:
+                last_err = e
+            time.sleep(0.4)
+        raise RuntimeError(f"连接 Gadget 超时（25s）：{last_err}。请确认已安装注入版 APK，或关闭 on_load 阻塞重试")
+
+    def _run(self) -> None:
+        import frida
+
+        script_path = self._pick_script_path(frida)
+        if not script_path.is_file():
+            raise RuntimeError(f"未找到注入脚本 {script_path}（若使用 Frida 17，请先编译 agent.bundle.js）")
+
+        host = self.options.get("host")
+        serial = self.options.get("device_serial")
         launch_mode = self.options.get("launch_mode")
         if not launch_mode:
             launch_mode = "attach" if self.options.get("is_attach", False) else "spawn"
@@ -620,21 +717,45 @@ class HookSession(BaseSession):
         if str(self.package).isdigit():
             launch_mode = "attach"
 
-        if self.options.get("clear_data") and not str(self.package).isdigit():
-            _run_adb(["shell", "am", "force-stop", str(self.package)], serial=serial, timeout=8)
-            out = _run_adb(["shell", "pm", "clear", str(self.package)], serial=serial, timeout=15).decode("utf-8", "ignore")
-            self._emit_marker("note", f"已清除应用数据复现首启状态（{out.strip()}）")
-
-        if launch_mode == "attach":
-            target_pid = self._resolve_running_pid()
-            self._pid = target_pid
-            self._frida_session = self._device.attach(int(target_pid))
-        elif launch_mode == "am_attach":
-            self._pid = self._cold_launch_and_attach(serial)
-            self._frida_session = self._device.attach(int(self._pid))
+        if launch_mode == "gadget":
+            self._setup_gadget_device(frida, serial)
         else:
-            self._pid = self._device.spawn([self.package])
-            self._frida_session = self._device.attach(self._pid)
+            if host:
+                self._device = frida.get_device_manager().add_remote_device(host)
+            elif serial:
+                self._device = frida.get_device(serial, timeout=5)
+            else:
+                self._device = frida.get_usb_device(timeout=5)
+
+            # 预检：拒绝非 root 的 jailed ADB 模拟模式（能枚举进程但无法注入，避免无效冷启动目标 App）
+            try:
+                _params = self._device.query_system_parameters() or {}
+                if _params.get("access") == "jailed":
+                    raise RuntimeError(
+                        "JAILED_MODE: 当前设备处于非 Root 受限模式（未运行 root 版 frida-server），仅能枚举进程但无法注入应用。"
+                        "请换用已 Root（Magisk）并运行 frida-server 的设备，或点击左栏「非 Root 与注入工具箱」使用 Gadget 重打包注入。"
+                    )
+            except RuntimeError as e:
+                if "JAILED_MODE:" in str(e):
+                    raise
+            except Exception:
+                pass
+
+            if self.options.get("clear_data") and not str(self.package).isdigit():
+                _run_adb(["shell", "am", "force-stop", str(self.package)], serial=serial, timeout=8)
+                out = _run_adb(["shell", "pm", "clear", str(self.package)], serial=serial, timeout=15).decode("utf-8", "ignore")
+                self._emit_marker("note", f"已清除应用数据复现首启状态（{out.strip()}）")
+
+            if launch_mode == "attach":
+                target_pid = self._resolve_running_pid()
+                self._pid = target_pid
+                self._frida_session = self._device.attach(int(target_pid))
+            elif launch_mode == "am_attach":
+                self._pid = self._cold_launch_and_attach(serial)
+                self._frida_session = self._device.attach(int(self._pid))
+            else:
+                self._pid = self._device.spawn([self.package])
+                self._frida_session = self._device.attach(self._pid)
 
         with open(script_path, "r", encoding="utf-8") as f:
             code = f.read()
@@ -646,17 +767,27 @@ class HookSession(BaseSession):
 
         init_msg = self._build_init_msg()
         self._post(init_msg)
-        if launch_mode == "spawn":
-            self._device.resume(self._pid)
+        if launch_mode in ("spawn", "gadget"):
+            try:
+                self._device.resume(self._pid)
+            except Exception:
+                # Gadget on_load=wait 在部分版本 attach 时已自动放行，resume 报 invalid PID 可忽略
+                if launch_mode == "spawn":
+                    raise
 
         wait_time = float(self.options.get("wait_time") or 0)
         if wait_time > 0:
             self._stop_event.wait(wait_time)
             self._post(init_msg)
 
-        deadline = time.time() + 5.0
+        deadline = time.time() + (15.0 if launch_mode == "gadget" else 5.0)
         while not self._loaded_event.is_set() and time.time() < deadline and not self._stop_event.is_set():
             self._post(init_msg)
+            if launch_mode == "gadget":
+                try:
+                    self._device.resume(self._pid)
+                except Exception:
+                    pass
             self._stop_event.wait(0.3)
 
         if self._stop_event.is_set():

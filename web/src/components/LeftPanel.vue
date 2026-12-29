@@ -1,4 +1,6 @@
 <script setup>
+import { ref } from 'vue'
+import DeviceToolboxModal from './modals/DeviceToolboxModal.vue'
 import {
   store,
   isSessionLive,
@@ -21,6 +23,13 @@ async function setAllModules(val) {
 
 function editHook(h) {
   openCustomHookModal({ ...h })
+}
+
+const showToolbox = ref(false)
+const toolboxTab = ref('gadget')
+function openToolbox(tab) {
+  toolboxTab.value = tab
+  showToolbox.value = true
 }
 </script>
 
@@ -64,6 +73,13 @@ function editHook(h) {
         <button class="btn" @click="store.ui.showSdkRules = true">
           ◈ 第三方 SDK 库
         </button>
+        <button class="btn gadget-btn" @click="openToolbox('gadget')">
+          🧬 Gadget 注入（免 Root）
+        </button>
+        <div class="mini-2col">
+          <button class="btn btn-sm" @click="openToolbox('perms')">🔑 权限预授权</button>
+          <button class="btn btn-sm" @click="openToolbox('wireless')">📶 无线/Shizuku</button>
+        </div>
       </div>
 
       <div class="hook-section-head">
@@ -110,6 +126,8 @@ function editHook(h) {
         </div>
       </div>
     </div>
+
+    <DeviceToolboxModal v-if="showToolbox" :initial-tab="toolboxTab" @close="showToolbox = false" />
   </aside>
 </template>
 
@@ -206,6 +224,21 @@ function editHook(h) {
 
 .quick-actions .btn {
   width: 100%;
+}
+
+.gadget-btn {
+  border-color: rgba(167, 139, 250, 0.5);
+  color: #c4b5fd;
+  background: rgba(167, 139, 250, 0.08);
+}
+.gadget-btn:hover {
+  background: rgba(167, 139, 250, 0.16);
+  border-color: rgba(167, 139, 250, 0.8);
+}
+.mini-2col {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
 }
 
 .hook-section-head {

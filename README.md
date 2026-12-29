@@ -23,18 +23,24 @@ CamilleLand 将 Camille 的 Frida 敏感接口 Hook 能力与现代化的 Web �
 - **自定义 Hook 编辑器**：网页直接添加类名/方法名/参数过滤规则动态下发；支持从调用栈一键 `+ Hook` 反向生成规则。
 - **自动截图留证与报告导出**：SQLite 实时持久化，一键导出 Excel 双 Sheet（问题汇总 + 全量轨迹）与带截图、调用栈、整改建议的 Word 报告。
 - **性能友好的投屏与留证**：「实时捕捉截图」开关默认关闭，提供手动「截一帧」；页面切后台自动暂停投屏拉流，空闲时零后台截图负担。
+- **同时支持 Frida 16 与 Frida 17（适配 Android 15/16）**：
+  - Frida 17 起不再内置 `Java` bridge，仓库已预编译好内嵌 `frida-java-bridge` 的 `island/agent/agent.bundle.js`（普通用户 `git clone` 后无需 Node 编译注入脚本，直接加载即可）。
+  - 后端按本机 `frida` 主版本自动选择注入脚本（16.x 用 `agent.js`，17.x 用 `agent.bundle.js`），并自动下载部署与本机主版本一致的 `frida-server`（根权限方式自动兼容 Magisk `su -c`、toybox `su 0` 与模拟器 `adb root`，脚本经 stdin 传输不受 Windows 引号转义影响）。
+- **免 Root 一键 Gadget 注入（重打包重签名）**：左栏「Gadget 注入（免 Root）」一键完成从设备拉取 APK（或上传本地 APK）→ 自动识别 CPU ABI → 自动准备 `apktool` 与官方匹配版本 `frida-gadget` → `apktool -r` 反编译并在 Application / 启动 Activity 注入 `loadLibrary` → 写入 `on_load: wait` 配置 → 回编译、`zipalign`、`apksigner` 签名 → 卸载原包并安装测试包 → 自动通过 `adb forward` 连接进程内 Gadget 并恢复放行冷启动，全程无需 Root 即可抓取首启「同意前收集」。
+- **权限预授权与无线调试工具箱**：
+  - **权限预授权（免 Root）**：通过 `pm grant/revoke` 管理定位、相机、麦克风、通讯录、电话、存储等 9 类敏感运行时权限，支持一键全授/全撤，方便对照测试「授权后超范围收集」「拒绝权限后是否偷跑」。
+  - **无线调试 / Shizuku**：支持 `adb connect` 无线连接、`adb pair` 配对码配对、USB 切换 `tcpip` 网络监听；提供 Shizuku 安装/服务/`rish` 状态检测及能力边界说明。
 
 ## 环境要求
 
 | 组件 | 要求说明 |
 | --- | --- |
 | 操作系统 | Windows（一键脚本原生支持；后端基于 FastAPI，ADB/投屏路径已适配 Windows） |
-| Python | 3.10+（推荐 3.11），依赖 `frida==16.5.9`（设备端 `frida-server` 也使用 `16.5.9`） |
-| Node.js | 18+（构建 Vue 3 前端用；首次启动若未构建会自动执行 `npm install && npm run build`） |
+| Python | 3.10+（推荐 3.11），`frida>=16.5,<18`（16.x 与 17.x 均可；设备端 `frida-server` 或 `frida-gadget` 会自动匹配本机版本） |
+| Node.js | 18+（仅首次构建 Vue 前端时需要；前端已 `vite build` 一次后双击 bat 直接跑） |
 | ADB | Android Platform-Tools（加入系统 PATH） |
-| 测试设备 | 已 Root（Magisk 或 `adb root`）的 Android 手机或模拟器，运行与主端一致的 `frida-server`（默认路径 `/data/local/tmp/frida-server`） |
-
-> 非 Root 真机会处于 Frida `jailed` 受限模式，仅能枚举进程无法注入 App，界面会明确提示；非 Root 场景需采用 frida-gadget 重打包方案。
+| Root 模式设备 | 已 Root（Magisk 或模拟器 `adb root`）的手机或模拟器，运行与主端一致的 `frida-server`（点「拉起 server」自动下载部署） |
+| 非 Root Gadget 模式 | JDK 17+（提供 `java` / `keytool`）及 Android SDK build-tools（可选 `apksigner.jar`，缺失时回退 JDK `jarsigner`）；`apktool` 会自动复用本机 `apktool*.jar` 或自动下载到 `data/gadget_tools/` |
 
 ## 快速开始
 
@@ -89,6 +95,25 @@ npm run dev
    - 在投屏上点击「同意」并勾选「下次点击画面视为同意隐私政策」，或直接点「标记已同意 · 记 T0」，时间轴即按 T0 切分前后行为归属。
 5. **查看取证与导出报告**：点击右侧任一事件查看参数、调用栈（可一键 `+ Hook`）与延迟抓取的真实屏幕快照；点顶栏「导出 Excel」「导出 Word」获取合规问题单与行为轨迹。
 
+### 非 Root 真机检测路径怎么选？
+
+| 场景 | 推荐方式 | 说明 |
+| --- | --- | --- |
+| 想保留原 App 签名、免重打包 | 用 Root 手机 / Root 模拟器 +「拉起 server」 | 体验最完整、无签名校验问题 |
+| 非 Root 手机、普通未加固 App | 左栏「🧬 Gadget 注入（免 Root）」 | 自动拉取 APK 重打包安装并连接，实测约 15~40 秒完成全流程（不含大包下载） |
+| 只想测「权限授予后 / 拒绝后行为」 | 左栏「权限预授权」+ Attach 进程 | 直接 `pm grant/revoke` 免 Root 操作权限 |
+| 加固壳、强签名校验 App 且无 Root | 优先在 Root 模拟器（脱壳/去校验环境）测试 | Gadget 重签名包可能被壳自校验拦截 |
+
+### 重新编译注入脚本（仅开发者修改 `agent.js` 后需要）
+
+仓库已提交编译产物 `island/agent/agent.bundle.js`，日常使用者无需执行本步骤。若修改了 `agent.js`：
+
+```bash
+cd island/agent
+npm install
+npm run build   # 使用 esbuild 将 frida-java-bridge 内联打包为 agent.bundle.js
+```
+
 ## 目录结构
 
 ```text
@@ -97,20 +122,21 @@ npm run dev
 ├── launch_island.py            # 智能启动器（复用已运行服务 / 拉起后台服务）
 ├── start_island.py             # 后端入口（含前端自动构建、frida-server 预热）
 ├── island/                     # Python 后端与核心引擎
-│   ├── agent/agent.js          # 改造后的 Frida 注入脚本（软开关、懒计算、合并防刷屏）
-│   ├── core/                   # 会话管理、规则引擎、SDK 匹配、取证帧、存储与报告
+│   ├── agent/                  # agent.js（16.x 原生桥）+ agent.bundle.js（17+ 内嵌 Java 桥）与构建配置
+│   ├── core/                   # 会话管理、gadget.py 重打包注入、规则引擎、SDK 匹配、取证与报告
 │   └── server/                 # FastAPI REST + WebSocket 服务
 ├── web/                        # Vue 3 + Vite 前端源码
 ├── utlis/sdk.json              # 第三方 SDK 识别规则库（源自上游 Camille）
-├── camille.py / script.js      # 保留的原版命令行程序（可独立使用）
-└── tests/                      # 单元测试与接口测试
+├── camille.py / script.js      # 保留的原版命令行程序（基于 Frida 16.x 内置 Java 桥，若在 17.x 下使用请用 Frida 17 REPL）
+└── tests/                      # 单元测试（后端核心、预检拦截、Gadget 插桩与权限逻辑）
 ```
 
-运行单元测试：
+运行单元测试（均不需要真机）：
 
 ```bash
 python tests/test_backend.py
 python tests/test_precheck.py
+python tests/test_gadget_and_tools.py
 ```
 
 ## 原版 Camille 说明
@@ -128,4 +154,8 @@ python camille.py com.example.app -u phone,system -f demo.xls
 
 ## License
 
-[MIT](LICENSE)
+本项目自有代码采用 [MIT](LICENSE) 许可证。
+
+第三方组件说明：
+- `island/agent/agent.bundle.js` 内联打包了官方未修改的 [`frida-java-bridge`](https://github.com/frida/frida-java-bridge)（遵循其原许可 LGPL-2.0 WITH wxWindows-exception-3.1）。
+- 运行时自动下载的 `frida-server` / `frida-gadget` 来自 [Frida 官方 Release](https://github.com/frida/frida/releases)（Frida 许可证为 wxWindows Library Licence 3.1）。

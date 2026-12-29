@@ -47,7 +47,8 @@ class TestPrecheckBlocking(unittest.TestCase):
                     return "uid=0(root) gid=0(root) context=u:r:su:s0\n"
                 raise RuntimeError("su: not found")
             if "INSTALLED" in inner:
-                return "INSTALLED\n16.5.9\n"
+                import frida as _f
+                return "INSTALLED\n" + _f.__version__ + "\n"
             if "pidof" in inner:
                 return "1234\n"
             if "mv -f" in inner or "chmod" in inner:

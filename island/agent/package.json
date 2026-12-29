@@ -1,0 +1,16 @@
+{
+  "name": "camilleland-agent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Frida agent bundle builder (bundles frida-java-bridge for Frida 17+)",
+  "scripts": {
+    "build": "esbuild entry.js --bundle --minify --format=iife --platform=browser --target=es2020 --outfile=agent.bundle.js"
+  },
+  "dependencies": {
+    "buffer": "^6.0.3",
+    "frida-java-bridge": "^7.0.10"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

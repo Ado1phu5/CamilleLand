@@ -4,10 +4,12 @@ import asyncio
 import time
 import json
 import re
+import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import frida
-from fastapi import Body, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -18,12 +20,17 @@ from island.core.device import (
     check_device_readiness,
     check_env,
     frida_server_status,
+    get_permission_state,
     list_devices,
     list_packages,
     list_processes,
+    manage_permissions,
+    shizuku_status,
     start_frida_server,
     stop_frida_server,
+    wireless_adb,
 )
+from island.core.gadget import UPLOADS_DIR, get_job, submit_gadget_job
 from island.core.models import DATA_DIR, MODULE_LABELS, MODULES, PROJECT_ROOT
 from island.core.report import export_excel, export_word
 from island.server.manager import SessionManager
@@ -117,6 +124,98 @@ def api_frida_server_control(body: dict = Body(...)):
     if action == "stop":
         return stop_frida_server(serial)
     return start_frida_server(serial, port=port)
+
+
+@app.post("/api/devices/wireless")
+def api_devices_wireless(body: dict = Body(...)):
+    return wireless_adb(
+        action=body.get("action") or "connect",
+        address=body.get("address") or "",
+        code=body.get("code") or "",
+        serial=body.get("serial") or None,
+    )
+
+
+@app.get("/api/devices/shizuku")
+def api_devices_shizuku(serial: str = Query(default="")):
+    return shizuku_status(serial or None)
+
+
+@app.get("/api/devices/permissions")
+def api_get_permissions(serial: str = Query(default=""), package: str = Query(default="")):
+    return get_permission_state(serial or None, package)
+
+
+@app.post("/api/devices/permissions")
+def api_manage_permissions(body: dict = Body(...)):
+    return manage_permissions(
+        body.get("serial") or None,
+        body.get("package") or "",
+        action=body.get("action") or "grant",
+        keys=body.get("keys") or [],
+    )
+
+
+@app.post("/api/gadget/upload")
+async def api_gadget_upload(file: UploadFile = File(...)):
+    name = Path(file.filename or "app.apk").name
+    if not name.lower().endswith(".apk"):
+        raise HTTPException(status_code=400, detail="请上传 .apk 安装包文件")
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    dst = UPLOADS_DIR / f"{uuid.uuid4().hex[:10]}_{name}"
+    content = await file.read()
+    if len(content) < 4096:
+        raise HTTPException(status_code=400, detail="上传的 APK 文件过小或为空")
+    dst.write_bytes(content)
+    return {"apk_path": str(dst), "filename": name, "size": len(content)}
+
+
+@app.post("/api/gadget/inject")
+def api_gadget_inject(body: dict = Body(default={})):
+    serial = body.get("serial") or None
+    package = (body.get("package") or "").strip()
+    apk_path = body.get("apk_path") or None
+    if not package and not apk_path:
+        raise HTTPException(status_code=400, detail="请填写目标包名或上传 APK 文件")
+    if str(package).isdigit():
+        raise HTTPException(status_code=400, detail="Gadget 重打包请填写包名，不支持纯数字 PID")
+
+    extra_options = dict(body.get("options") or {})
+    pkg_name = package or None
+
+    def _on_built(result: dict) -> str:
+        nonlocal pkg_name
+        pkg_name = result.get("package") or pkg_name or ""
+        opts = dict(extra_options)
+        opts["launch_mode"] = "gadget"
+        opts["device_serial"] = result.get("serial") or serial
+        opts["clear_data"] = False
+        opts["on_load_wait"] = result.get("on_load_wait", True)
+        sess = manager.create_session(pkg_name, mode="frida", options=opts)
+        return sess.session_id
+
+    job_id = submit_gadget_job(
+        {
+            "serial": serial,
+            "package": package,
+            "apk_path": apk_path,
+            "abi": body.get("abi") or None,
+            "on_load_wait": body.get("on_load_wait", True),
+            "uninstall_first": body.get("uninstall_first", True),
+            "grant_runtime_permissions": body.get("grant_runtime_permissions", False),
+            "custom_inject_class": body.get("custom_inject_class") or None,
+        },
+        on_built=_on_built,
+    )
+    return {"job_id": job_id}
+
+
+@app.get("/api/gadget/jobs/{job_id}")
+def api_gadget_job(job_id: str):
+    job = get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return job
 
 
 @app.get("/api/packages")
