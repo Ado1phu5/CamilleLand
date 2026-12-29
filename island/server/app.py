@@ -194,19 +194,22 @@ def api_gadget_inject(body: dict = Body(default={})):
         sess = manager.create_session(pkg_name, mode="frida", options=opts)
         return sess.session_id
 
-    job_id = submit_gadget_job(
-        {
-            "serial": serial,
-            "package": package,
-            "apk_path": apk_path,
-            "abi": body.get("abi") or None,
-            "on_load_wait": body.get("on_load_wait", True),
-            "uninstall_first": body.get("uninstall_first", True),
-            "grant_runtime_permissions": body.get("grant_runtime_permissions", False),
-            "custom_inject_class": body.get("custom_inject_class") or None,
-        },
-        on_built=_on_built,
-    )
+    try:
+        job_id = submit_gadget_job(
+            {
+                "serial": serial,
+                "package": package,
+                "apk_path": apk_path,
+                "abi": body.get("abi") or None,
+                "on_load_wait": body.get("on_load_wait", True),
+                "uninstall_first": body.get("uninstall_first", True),
+                "grant_runtime_permissions": body.get("grant_runtime_permissions", False),
+                "custom_inject_class": body.get("custom_inject_class") or None,
+            },
+            on_built=_on_built,
+        )
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     return {"job_id": job_id}
 
 
@@ -450,17 +453,31 @@ def api_screen_size(serial: str = ""):
 
 
 def _capture_screen_png(serial: str | None) -> bytes | None:
-    png = _run_adb(["exec-out", "screencap", "-p"], serial=serial, timeout=4)
-    if png and png[:4] == b"\x89PNG":
-        return png
+    last_err = ""
+    for _ in range(3):
+        try:
+            png = _run_adb(["exec-out", "screencap", "-p"], serial=serial, timeout=10)
+            if png and png[:4] == b"\x89PNG":
+                return png
+            last_err = f"返回非 PNG 数据（{len(png or b'')} 字节）"
+        except Exception as e:
+            last_err = str(e) or type(e).__name__
+        time.sleep(0.4)
+    if last_err:
+        _log_capture_err(serial, last_err)
     return None
+
+
+def _log_capture_err(serial: str | None, err: str) -> None:
+    import sys as _sys
+    print(f"[snapshot] screencap failed serial={serial}: {err}", file=_sys.stderr, flush=True)
 
 
 @app.get("/api/screen/snapshot")
 def api_screen_snapshot(serial: str = Query(default="")):
     png = _capture_screen_png(serial or None)
     if not png:
-        raise HTTPException(status_code=404, detail="未检测到设备或截图失败")
+        raise HTTPException(status_code=503, detail="实时截图失败：设备未响应 screencap 或连接瞬断（可重试）")
     return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store"})
 
 

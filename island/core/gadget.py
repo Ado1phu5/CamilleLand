@@ -70,6 +70,29 @@ def _run_proc(cmd: list, timeout: float = 180.0, cwd: str | None = None) -> str:
     return (out + "\n" + err).strip()
 
 
+def _pm_path_installed(serial: str | None, package: str) -> bool:
+    try:
+        out = _run_adb(["shell", "pm", "path", package], serial=serial, timeout=10).decode("utf-8", "replace")
+        return "package:" in out
+    except Exception:
+        return False
+
+
+def ensure_package_uninstalled(serial: str | None, package: str, log=None) -> bool:
+    """卸载前先探测是否已安装；首次安装（未装原包）时跳过卸载，避免 pm uninstall 报 Failure 中断任务。"""
+    log = log or (lambda _msg: None)
+    if not package:
+        return False
+    if not _pm_path_installed(serial, package):
+        log(f"设备当前未安装 {package}，跳过卸载，直接安装重签名测试包")
+        return False
+    log(f"正在卸载原签名应用 {package}（将清空其本地数据）...")
+    _run_adb(["shell", "pm", "uninstall", package], serial=serial, timeout=60)
+    if _pm_path_installed(serial, package):
+        raise RuntimeError(f"卸载后仍检测到 {package}，请检查设备是否禁止卸载该应用或存在多用户残留")
+    return True
+
+
 def find_java() -> str:
     cand = []
     if os.environ.get("JAVA_HOME"):
@@ -145,57 +168,79 @@ def _download_file(url: str, target: Path, timeout: float = 180.0):
     raise RuntimeError(f"下载失败 {url}：{last_err}")
 
 
+LEGACY_GADGET_DIR = Path("D:/tools/frida-gadget")
+
+
 def ensure_gadget_so(version: str, abi: str, job_id: str | None = None) -> Path:
-    """确保本地有匹配 frida 版本与设备 ABI 的 libfrida-gadget.so（ELF 架构严格校验）。"""
+    """确保本地有严格匹配 frida 版本与设备 ABI 的 libfrida-gadget.so。
+
+    同时校验 ELF 架构与二进制内嵌版本号字符串：防止把本机遗留的 16.x 同名 libfrida-gadget.so
+    误当作 17.x 注入，导致 Gadget 协议握手失败（ProtocolError）。
+    """
     _ensure_dirs()
     arch_name = _ABI_TO_FRIDA.get(abi)
     if not arch_name:
         raise RuntimeError(f"暂不支持为设备 ABI {abi} 准备 frida-gadget（支持 arm64-v8a / armeabi-v7a / x86_64 / x86）")
     target = TOOLS_CACHE_DIR / f"frida-gadget-{version}-android-{arch_name}.so"
     expected_machine = {"arm64-v8a": 183, "armeabi-v7a": 40, "x86_64": 62, "x86": 3}[abi]
+    ver_bytes = str(version).encode("ascii")
 
     def _valid_so(p: Path) -> bool:
         if not p.is_file() or p.stat().st_size < 1024 * 1024:
             return False
-        with open(p, "rb") as f:
-            head = f.read(20)
-        if head[:4] != b"\x7fELF":
+        data = p.read_bytes()
+        if data[:4] != b"\x7fELF":
             return False
-        machine = struct.unpack("<H", head[18:20])[0]
-        return machine == expected_machine
+        machine = struct.unpack("<H", data[18:20])[0]
+        return machine == expected_machine and ver_bytes in data
 
     if _valid_so(target):
         if job_id:
             _log(job_id, f"复用缓存的 frida-gadget {version}（{arch_name}）")
         return target
 
-    # 兼容本机已下载的 D:/tools/frida-gadget/ 中同版本二进制
-    local_legacy = Path("D:/tools/frida-gadget")
-    for cand in (local_legacy / f"frida-gadget-{version}-android-{arch_name}.so", local_legacy / "libfrida-gadget.so"):
-        if _valid_so(cand):
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(cand, target)
-            if job_id:
-                _log(job_id, f"复用本机已有 frida-gadget 二进制：{cand}")
-            return target
+    # 仅复用文件名明确带版本号的二进制，不碰无版本号的 libfrida-gadget.so
+    cand = LEGACY_GADGET_DIR / f"frida-gadget-{version}-android-{arch_name}.so"
+    if _valid_so(cand):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(cand, target)
+        if job_id:
+            _log(job_id, f"复用本机已有 frida-gadget 二进制：{cand}")
+        return target
+    if target.exists():
+        # 缓存里是同名的错误版本二进制，清理后重新准备
+        target.unlink(missing_ok=True)
 
     xz_cache = TOOLS_CACHE_DIR / f"frida-gadget-{version}-android-{arch_name}.so.xz"
-    if not xz_cache.is_file():
-        url = f"https://github.com/frida/frida/releases/download/{version}/frida-gadget-{version}-android-{arch_name}.so.xz"
-        if job_id:
-            _log(job_id, f"正在下载官方 frida-gadget {version}（{arch_name}）...")
-        _download_file(url, xz_cache, timeout=180)
+    url = f"https://github.com/frida/frida/releases/download/{version}/frida-gadget-{version}-android-{arch_name}.so.xz"
 
-    tmp = target.with_suffix(".tmp")
-    try:
-        with lzma.open(xz_cache, "rb") as fin, open(tmp, "wb") as fout:
-            shutil.copyfileobj(fin, fout, length=512 * 1024)
-        tmp.replace(target)
-    finally:
-        tmp.unlink(missing_ok=True)
-    if not _valid_so(target):
-        raise RuntimeError("解压后的 frida-gadget 不是有效 ELF 或 CPU 架构不匹配")
-    return target
+    for attempt in range(2):
+        if not xz_cache.is_file():
+            if job_id:
+                _log(job_id, f"正在下载官方 frida-gadget {version}（{arch_name}）...")
+            _download_file(url, xz_cache, timeout=180)
+
+        tmp = target.with_suffix(".tmp")
+        try:
+            with lzma.open(xz_cache, "rb") as fin, open(tmp, "wb") as fout:
+                shutil.copyfileobj(fin, fout, length=512 * 1024)
+            tmp.replace(target)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            xz_cache.unlink(missing_ok=True)
+            if attempt == 0:
+                continue
+            raise RuntimeError(f"frida-gadget {version} 压缩包解压失败") from None
+        finally:
+            tmp.unlink(missing_ok=True)
+
+        if _valid_so(target):
+            return target
+        # 解压出来版本不符：删除缓存重新下载一次再校验
+        target.unlink(missing_ok=True)
+        xz_cache.unlink(missing_ok=True)
+
+    raise RuntimeError(f"解压后的 frida-gadget 未通过版本/架构校验（期望版本 {version}，ABI {abi}）")
 
 
 def _find_sdk_jar_and_tools() -> tuple[Path | None, Path | None, Path | None]:
@@ -513,10 +558,253 @@ def inject_load_library_into_smali(smali_path: Path) -> str:
     return "new_clinit"
 
 
+def _axml_u16(b, o):
+    return int.from_bytes(b[o:o + 2], "little")
+
+
+def _axml_u32(b, o):
+    return int.from_bytes(b[o:o + 4], "little")
+
+
+def _axml_str_pool_chunk(strings: list[str], utf8: bool, orig_header: bytes) -> bytes:
+    import struct
+
+    offsets, blob = [], bytearray()
+    for s in strings:
+        offsets.append(len(blob))
+        if utf8:
+            raw_b = s.encode("utf-8")
+            u16_len = len(s.encode("utf-16-le")) // 2
+
+            def enc8(n):
+                return bytes([n]) if n < 0x80 else bytes([0x80 | (n >> 8), n & 0xFF])
+
+            blob += enc8(u16_len) + enc8(len(raw_b)) + raw_b + b"\x00"
+        else:
+            raw_b = s.encode("utf-16-le")
+            u16_len = len(s.encode("utf-16-le")) // 2
+
+            def enc16(n):
+                return struct.pack("<H", n) if n < 0x8000 else struct.pack("<HH", 0x8000 | (n >> 16), n & 0xFFFF)
+
+            blob += enc16(u16_len) + raw_b + b"\x00\x00"
+    while len(blob) % 4:
+        blob.append(0)
+
+    hsz = 28
+    sstart = hsz + 4 * len(strings)
+    total = sstart + len(blob)
+    hdr = bytearray(orig_header[:28])
+    flags = int.from_bytes(orig_header[16:20], "little")
+    # type, headerSize, size, stringCount, styleCount, flags, stringsStart, stylesStart
+    struct.pack_into("<HHIIIIII", hdr, 0, 0x0001, hsz, total, len(strings), 0, flags, sstart, 0)
+    return bytes(hdr) + b"".join(struct.pack("<I", o) for o in offsets) + b"\x00" * (sstart - hsz - 4 * len(offsets)) + bytes(blob)
+
+
+def _axml_start_el(name_idx: int, ns_idx: int, attr_ns: int, attr_name: int, val_idx: int) -> bytes:
+    import struct
+
+    size = 56  # 36 头与扩展 + 1 个属性（20B）
+    buf = bytearray(size)
+    struct.pack_into("<HHI", buf, 0, 0x0102, 16, size)
+    struct.pack_into("<II", buf, 8, 1, 0xFFFFFFFF)
+    struct.pack_into("<II", buf, 16, ns_idx, name_idx)
+    struct.pack_into("<HHHHHH", buf, 24, 20, 20, 1, 0, 0, 0)
+    struct.pack_into("<III", buf, 36, attr_ns, attr_name, val_idx)
+    struct.pack_into("<HBBI", buf, 48, 8, 0, 0x03, val_idx)  # TYPE_STRING
+    return bytes(buf)
+
+
+def _axml_end_el(name_idx: int, ns_idx: int) -> bytes:
+    import struct
+
+    buf = bytearray(24)
+    struct.pack_into("<HHI", buf, 0, 0x0103, 16, 24)
+    struct.pack_into("<II", buf, 8, 1, 0xFFFFFFFF)
+    struct.pack_into("<II", buf, 16, ns_idx, name_idx)
+    return bytes(buf)
+
+
+def patch_binary_axml_manifest(raw: bytes, add_internet: bool = True, fix_enl: bool = False) -> tuple[bytes, dict]:
+    """直接修改二进制 AndroidManifest.xml（AOSP ResXMLTree 格式），无需全量解码资源。
+
+    - 向字符串池末尾追加字符串（不改变已有字符串索引，ResourceMap 无需变化）；
+    - 在 <application> 前插入 <uses-permission android:name="android.permission.INTERNET" />；
+    - 若原清单已有 extractNativeLibs 属性且需修正，原地改为 boolean true（TYPE_INT_BOOLEAN）。
+    """
+    import struct
+
+    if raw[:2] != b"\x03\x00":
+        raise RuntimeError("不是有效的二进制 AXML 文件")
+
+    pos = 8
+    sp_span = None
+    strings, utf8, flags = [], False, 0
+    root_ns = 0xFFFFFFFF
+    app_info = None  # (chunk_start, attr_name_idx_for_enl_pos...)
+    name_attr_idx = None
+    android_ns_idx = None
+    existing_perms = []
+    enl_attr_offsets = []  # 每个包含 extractNativeLibs 属性的 StartElement 中该属性的绝对偏移
+
+    while pos + 8 <= len(raw):
+        ctype = _axml_u16(raw, pos)
+        csize = _axml_u32(raw, pos + 4)
+        hsize = _axml_u16(raw, pos + 2)
+        if csize <= 0:
+            break
+        if ctype == 0x0001:
+            sp_span = (pos, pos + csize)
+            flags = _axml_u32(raw, pos + 16)
+            utf8 = bool(flags & 0x100)
+            scnt = _axml_u32(raw, pos + 8)
+            str_start = _axml_u32(raw, pos + 20)
+            for i in range(scnt):
+                so = _axml_u32(raw, pos + hsize + i * 4)
+                sp = pos + str_start + so
+                if utf8:
+                    b1 = raw[sp]
+                    p = sp + (2 if (b1 & 0x80) else 1)
+                    b2 = raw[p]
+                    if b2 & 0x80:
+                        blen = ((b2 & 0x7F) << 8) | raw[p + 1]
+                        p += 2
+                    else:
+                        blen = b2
+                        p += 1
+                    strings.append(raw[p:p + blen].decode("utf-8", "replace"))
+                else:
+                    s0 = _axml_u16(raw, sp)
+                    if s0 & 0x8000:
+                        slen = ((s0 & 0x7FFF) << 16) | _axml_u16(raw, sp + 2)
+                        sp += 4
+                    else:
+                        slen = s0
+                        sp += 2
+                    strings.append(raw[sp:sp + slen * 2].decode("utf-16-le", "replace"))
+        elif ctype == 0x0102:
+            name_idx = _axml_u32(raw, pos + 20)
+            name = strings[name_idx] if name_idx < len(strings) else ""
+            attr_start = _axml_u16(raw, pos + 24)
+            attr_cnt = _axml_u16(raw, pos + 28)
+            abase = pos + 16 + attr_start
+            attrs_here = {}
+            for i in range(attr_cnt):
+                ao = abase + i * 20
+                an_idx = _axml_u32(raw, ao + 4)
+                aname = strings[an_idx] if an_idx < len(strings) else ""
+                attrs_here[aname] = (ao, strings[_axml_u32(raw, ao + 8)] if _axml_u32(raw, ao + 8) < len(strings) else "")
+                if aname == "name" and android_ns_idx is None:
+                    name_attr_idx = an_idx
+                    android_ns_idx = _axml_u32(raw, ao)
+            if name == "manifest":
+                root_ns = _axml_u32(raw, pos + 16)
+            elif name == "uses-permission":
+                existing_perms.append(attrs_here.get("name", (0, ""))[1])
+            elif name == "application":
+                if "extractNativeLibs" in attrs_here:
+                    enl_attr_offsets.append(attrs_here["extractNativeLibs"][0])
+                if app_info is None:
+                    app_info = pos
+        pos += csize
+
+    if app_info is None:
+        raise RuntimeError("二进制 AXML 中未找到 <application> 节点")
+
+    info = {"internet_added": False, "enl_fixed": False}
+    cur_raw = bytearray(raw)
+
+    # 1) 原地修复 extractNativeLibs（等长修改，不影响偏移）
+    if fix_enl:
+        for ao in enl_attr_offsets:
+            struct.pack_into("<I", cur_raw, ao + 8, 0xFFFFFFFF)  # rawValue 置空
+            struct.pack_into("<HBBI", cur_raw, ao + 12, 8, 0, 0x12, 1)  # TYPE_INT_BOOLEAN = 1
+        info["enl_fixed"] = bool(enl_attr_offsets)
+
+    # 2) 追加 INTERNET 权限（保持根元素下位于 application 之前）
+    if add_internet and "android.permission.INTERNET" not in existing_perms:
+        if not sp_span:
+            raise RuntimeError("二进制 AXML 缺少字符串池")
+        sp_start, sp_end = sp_span
+        work_strings = list(strings) + ["uses-permission", "android.permission.INTERNET"]
+        # 复用已有 "name" 属性索引与 android 命名空间；若原包无任何属性则兜底追加
+        if name_attr_idx is None:
+            work_strings.append("name")
+            name_attr_idx = len(work_strings) - 1
+        if android_ns_idx is None:
+            uri = "http://schemas.android.com/apk/res/android"
+            if uri in work_strings:
+                android_ns_idx = work_strings.index(uri)
+            else:
+                work_strings.append(uri)
+                android_ns_idx = len(work_strings) - 1
+
+        idx_uses = work_strings.index("uses-permission")
+        idx_perm = work_strings.index("android.permission.INTERNET")
+        el_bytes = _axml_start_el(idx_uses, root_ns, android_ns_idx, name_attr_idx, idx_perm) + _axml_end_el(idx_uses, root_ns)
+
+        # 偏移重算：字符串池大小变化会影响其后所有 chunk，app_info 偏移需按新字符串池长度重新定位
+        new_sp_chunk = _axml_str_pool_chunk(work_strings, utf8, bytes(raw[sp_start:sp_end]))
+        prefix = bytes(cur_raw[:sp_start]) + new_sp_chunk
+        # 在原 sp_end..app_info 之间找出原 StartElement 序列，逐个拷贝直到原 <application> 起始位置
+        seg_start = sp_end
+        seg_end_in_new = app_info  # app_info 之前内容按原字节顺序紧随字符串池之后（中间可能有 ResourceMap/StartNamespace 等 chunk，长度不变）
+        # 注意：若 ResourceMap 在 sp_end 之后、其内容按 string index 映射——我们未改变原 index，只追加尾部 index，因此原样拷贝完全安全
+        mid_len = app_info - sp_end
+        inserted = bytes(cur_raw[seg_start:seg_start + mid_len]) + el_bytes
+        suffix = bytes(cur_raw[app_info:])
+        out = bytearray(prefix + inserted + suffix)
+        struct.pack_into("<I", out, 4, len(out))
+        info["internet_added"] = True
+        return bytes(out), info
+
+    return bytes(cur_raw), info
+
+
+def _manifest_has_internet(work_dir: Path) -> bool:
+    """判断清单是否已声明 INTERNET 权限（支持文本 XML 与二进制 AXML）。"""
+    raw = (work_dir / "AndroidManifest.xml").read_bytes()
+    if raw[:2] == b"\x03\x00":
+        events, _ = _parse_axml(raw)
+        return any(
+            name == "uses-permission" and attrs.get("name") == "android.permission.INTERNET"
+            for _, name, attrs in events
+        )
+    return "android.permission.INTERNET" in raw.decode("utf-8", errors="ignore")
+
+
+def ensure_internet_permission(work_dir: Path) -> bool:
+    """确保清单声明 android.permission.INTERNET。
+
+    Gadget listen 模式需要在应用进程内创建 TCP socket；缺少 INTERNET 权限的应用进程
+    不会被加入 inet(3003) 附加组，内核会直接拒绝 socket 创建（EPERM: Operation not permitted）。
+    """
+    manifest = work_dir / "AndroidManifest.xml"
+    raw = manifest.read_bytes()
+    if raw[:2] == b"\x03\x00":
+        raise RuntimeError("AndroidManifest.xml 仍为二进制 AXML，无法直接写入 INTERNET 权限")
+    text = raw.decode("utf-8")
+    if "android.permission.INTERNET" in text:
+        return False
+    tag = '<uses-permission android:name="android.permission.INTERNET" />\n    '
+    if re.search(r"<application\b", text):
+        new_text = re.sub(r"<application\b", tag + "<application", text, count=1)
+    else:
+        # 兜底：插在 <manifest ...> 开标签之后
+        new_text = re.sub(r"(<manifest\b[^>]*>)", r"\1\n    " + tag.strip(), text, count=1)
+    if new_text == text:
+        raise RuntimeError("无法定位清单插入位置以写入 INTERNET 权限")
+    manifest.write_text(new_text, encoding="utf-8")
+    return True
+
+
 def ensure_extract_native_libs(work_dir: Path) -> bool:
     """确保 AndroidManifest.xml 的 application 开启 extractNativeLibs=true（避免重打包 so 压缩/对齐问题）。"""
     manifest = work_dir / "AndroidManifest.xml"
-    text = manifest.read_text(encoding="utf-8", errors="ignore")
+    raw = manifest.read_bytes()
+    if raw[:2] == b"\x03\x00":
+        raise RuntimeError("AndroidManifest.xml 仍为二进制 AXML，无法直接写入 extractNativeLibs")
+    text = raw.decode("utf-8", errors="ignore")
     changed = False
     if "extractNativeLibs" in text:
         new_text = re.sub(r'extractNativeLibs="[^"]*"', 'extractNativeLibs="true"', text)
@@ -595,10 +883,20 @@ def build_and_install_gadget(
     mf_pkg, app_cls, launchers, app_attrs = parse_manifest_info(decomp_dir)
     raw_manifest = (decomp_dir / "AndroidManifest.xml").read_bytes()
     is_bin_manifest = raw_manifest[:2] == b"\x03\x00"
-    if is_bin_manifest and str(app_attrs.get("extractNativeLibs", "true")).lower() == "false":
-        _log(job_id, "检测到原包 extractNativeLibs=false 且清单为二进制，切换全量资源模式重新反编译以保证原生库正常释放")
-        _run_proc([java_bin, "-jar", str(apktool_jar), "d", "-f", str(src_apk), "-o", str(decomp_dir)], timeout=300)
-        mf_pkg, app_cls, launchers, app_attrs = parse_manifest_info(decomp_dir)
+    if is_bin_manifest:
+        need_enl_bin = str(app_attrs.get("extractNativeLibs", "true")).lower() == "false"
+        has_inet_bin = _manifest_has_internet(decomp_dir)
+        if need_enl_bin or not has_inet_bin:
+            mpath = decomp_dir / "AndroidManifest.xml"
+            new_bin, minfo = patch_binary_axml_manifest(raw_manifest, add_internet=not has_inet_bin, fix_enl=need_enl_bin)
+            mpath.write_bytes(new_bin)
+            if not _manifest_has_internet(decomp_dir):
+                mpath.write_bytes(raw_manifest)
+                raise RuntimeError("二进制清单补丁校验未通过（未检测到 INTERNET 权限），已回滚原清单")
+            if minfo.get("internet_added"):
+                _log(job_id, "已在二进制清单中直接补入 android.permission.INTERNET 权限（确保 Gadget 可监听本地端口）")
+            if minfo.get("enl_fixed"):
+                _log(job_id, "已在二进制清单中将 extractNativeLibs 修正为 true")
     if not package and mf_pkg:
         package = mf_pkg
     pkg_name = package or mf_pkg
@@ -637,7 +935,10 @@ def build_and_install_gadget(
         }
     }
     (lib_dir / "libfrida-gadget.config.so").write_text(json.dumps(gadget_cfg, indent=2), encoding="utf-8")
-    ensure_extract_native_libs(decomp_dir)
+    if not is_bin_manifest:
+        ensure_extract_native_libs(decomp_dir)
+        if ensure_internet_permission(decomp_dir):
+            _log(job_id, "已自动为测试包补充 android.permission.INTERNET 权限（确保 Gadget 可监听本地端口）")
     _log(job_id, f"已写入原生库与配置（on_load={'wait 阻塞等连接' if on_load_wait else 'resume 直接运行'}，监听 127.0.0.1:27042）")
 
     # 5. 回编译
@@ -679,12 +980,12 @@ def build_and_install_gadget(
     # 7. 安装到设备（重签名包与原签名冲突，需先卸载原包）
     installed = False
     if serial and uninstall_first and pkg_name:
-        _log(job_id, f"正在卸载原签名应用 {pkg_name}（将清空其本地数据）...")
-        _run_adb(["shell", "pm", "uninstall", pkg_name], serial=serial, timeout=60)
+        ensure_package_uninstalled(serial, pkg_name, log=lambda msg: _log(job_id, msg))
         _log(job_id, "正在安装 Gadget 测试包...")
+        _log(job_id, "提示：部分国产 ROM（如 ColorOS/OriginOS/MIUI）会拦截安装并弹出深度扫描或风险确认页，请在手机屏幕上手动完成扫描并点击「继续安装 / 仍然安装」")
         out = _run_proc(
             ["adb", "-s", serial, "install"] + (["-g"] if grant_runtime_permissions else []) + [str(signed)],
-            timeout=300,
+            timeout=600,
         )
         if "Success" not in out:
             raise RuntimeError(f"adb install 未返回 Success：{out[-500:]}")
@@ -717,8 +1018,15 @@ def build_and_install_gadget(
 
 def submit_gadget_job(params: dict, on_built=None) -> str:
     """后台线程执行构建；on_built(result) 可传入回调（如自动创建并启动 HookSession）。"""
-    job_id = uuid.uuid4().hex[:12]
+    serial_key = params.get("serial") or ""
     with _JOBS_LOCK:
+        for jid, j in GADGET_JOBS.items():
+            # 设备串号一致（或都未指定串号）且仍有 running 任务时拒绝重复提交，避免并发互卸互装与互停会话
+            if j.get("status") == "running":
+                running_serial = str((j.get("params_summary") or {}).get("serial") or "")
+                if running_serial == str(serial_key):
+                    raise RuntimeError(f"该设备已有 Gadget 注入任务正在执行中（job_id={jid}），请调用 gadget_job_status 等待其完成")
+        job_id = uuid.uuid4().hex[:12]
         GADGET_JOBS[job_id] = {
             "job_id": job_id,
             "status": "running",
@@ -726,6 +1034,7 @@ def submit_gadget_job(params: dict, on_built=None) -> str:
             "result": None,
             "error": "",
             "session_id": "",
+            "params_summary": {"serial": serial_key},
             "created_at": int(time.time() * 1000),
         }
 

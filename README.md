@@ -26,7 +26,9 @@ CamilleLand 将 Camille 的 Frida 敏感接口 Hook 能力与现代化的 Web �
 - **同时支持 Frida 16 与 Frida 17（适配 Android 15/16）**：
   - Frida 17 起不再内置 `Java` bridge，仓库已预编译好内嵌 `frida-java-bridge` 的 `island/agent/agent.bundle.js`（普通用户 `git clone` 后无需 Node 编译注入脚本，直接加载即可）。
   - 后端按本机 `frida` 主版本自动选择注入脚本（16.x 用 `agent.js`，17.x 用 `agent.bundle.js`），并自动下载部署与本机主版本一致的 `frida-server`（根权限方式自动兼容 Magisk `su -c`、toybox `su 0` 与模拟器 `adb root`，脚本经 stdin 传输不受 Windows 引号转义影响）。
-- **免 Root 一键 Gadget 注入（重打包重签名）**：左栏「Gadget 注入（免 Root）」一键完成从设备拉取 APK（或上传本地 APK）→ 自动识别 CPU ABI → 自动准备 `apktool` 与官方匹配版本 `frida-gadget` → `apktool -r` 反编译并在 Application / 启动 Activity 注入 `loadLibrary` → 写入 `on_load: wait` 配置 → 回编译、`zipalign`、`apksigner` 签名 → 卸载原包并安装测试包 → 自动通过 `adb forward` 连接进程内 Gadget 并恢复放行冷启动，全程无需 Root 即可抓取首启「同意前收集」。
+- **免 Root 一键 Gadget 注入（重打包重签名）**：左栏「Gadget 注入（免 Root）」一键完成从设备拉取 APK（或上传本地 APK）→ 自动识别 CPU ABI → 自动准备 `apktool` 与**严格匹配本机版本**的官方 `frida-gadget`（校验 ELF 架构与内嵌版本号，防旧版本缓存/遗留文件混入导致协议握手失败）→ `apktool -r` 反编译并在 Application / 启动 Activity 注入 `loadLibrary` → 自动补入 `android.permission.INTERNET`（支持纯 Python 直接修改二进制 AXML 清单，避免部分 ROM/无资源包全量解码编译异常；缺少 INTERNET 会导致内核拒绝 Gadget 创建 socket）→ 写入 `on_load: wait` 配置 → 回编译、`zipalign`、`apksigner` 签名 → 卸载原包（未安装自动跳过卸载）并安装测试包 → 自动通过 `adb forward` 连接进程内 Gadget 并恢复放行冷启动，全程无需 Root 即可抓取首启「同意前收集」。
+  - 同一设备并发重复提交 Gadget 注入会被 `409` 拦截并返回进行中的 `job_id`，防止互卸互装与互停会话；会话停止/异常退出时会主动移除 `remove_remote_device` 与端口转发，释放 Gadget 客户端连接槽位。
+  - **国产 ROM 安装增强防护提示**：ColorOS / OriginOS / MIUI 等系统首次 USB 安装第三方重签名 APK 时可能弹出「深度扫描 / 开发者身份未验证 / 仍然安装」确认页，需在手机屏幕上手动确认（或在 AI 接入时通过 MCP 的 `get_screen` + `tap_screen` 自动点击确认），安装步骤超时时间已放宽至 600s。
 - **权限预授权与无线调试工具箱**：
   - **权限预授权（免 Root）**：通过 `pm grant/revoke` 管理定位、相机、麦克风、通讯录、电话、存储等 9 类敏感运行时权限，支持一键全授/全撤，方便对照测试「授权后超范围收集」「拒绝权限后是否偷跑」。
   - **无线调试 / Shizuku**：支持 `adb connect` 无线连接、`adb pair` 配对码配对、USB 切换 `tcpip` 网络监听；提供 Shizuku 安装/服务/`rish` 状态检测及能力边界说明。

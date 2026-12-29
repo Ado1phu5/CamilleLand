@@ -350,7 +350,10 @@ def _run_adb(args: list[str], serial: str | None = None, timeout: float = 5.0) -
             break
         time.sleep(0.2)
     if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.decode("utf-8", errors="replace").strip() or "adb failed")
+        err_s = proc.stderr.decode("utf-8", errors="replace").strip()
+        out_s = proc.stdout.decode("utf-8", errors="replace").strip()
+        # Android shell 工具（如 pm uninstall）失败时常把原因写到 stdout 而 stderr 为空
+        raise RuntimeError((err_s or out_s or "adb failed")[:500])
     return proc.stdout or b""
 
 

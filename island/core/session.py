@@ -420,6 +420,16 @@ class HookSession(BaseSession):
                 except Exception:
                     pass
                 self._frida_session = None
+        # 必须移除 Frida DeviceManager 中的 remote device，否则其后台 RPC 连接池继续持有连接，
+        # 导致 Gadget listen 单客户端槽位被占用，后续会话再连报 ProtocolError（unable to communicate with remote frida-server）。
+        remote_addr = getattr(self, "_gadget_remote_addr", None)
+        if remote_addr:
+            try:
+                import frida as _frida
+                _frida.get_device_manager().remove_remote_device(remote_addr)
+            except Exception:
+                pass
+            self._gadget_remote_addr = None
         local_port = getattr(self, "_gadget_local_port", None)
         if local_port:
             try:
@@ -616,10 +626,12 @@ class HookSession(BaseSession):
             _run_adb(["forward", f"tcp:{local_port}", f"tcp:{gadget_port}"], serial=serial, timeout=8)
             addr = f"127.0.0.1:{local_port}"
             self._device = frida_mod.get_device_manager().add_remote_device(addr)
+            self._gadget_remote_addr = addr
         else:
             host = self.options.get("gadget_host") or "127.0.0.1:27042"
             addr = host
             self._device = frida_mod.get_device_manager().add_remote_device(addr)
+            self._gadget_remote_addr = addr
         return addr
 
     def _setup_gadget_device(self, frida_mod, serial):
@@ -669,6 +681,7 @@ class HookSession(BaseSession):
         self._emit_marker("note", f"Gadget 模式：adb forward {addr} -> tcp:{gadget_port}，连接 Gadget ...")
 
         dev = frida_mod.get_device_manager().add_remote_device(addr)
+        self._gadget_remote_addr = addr
         deadline = time.time() + 25
         last_err = None
         while time.time() < deadline and not self._stop_event.is_set():
@@ -699,7 +712,12 @@ class HookSession(BaseSession):
             except Exception as e:
                 last_err = e
             time.sleep(0.4)
-        raise RuntimeError(f"连接 Gadget 超时（25s）：{last_err}。请确认已安装注入版 APK，或关闭 on_load 阻塞重试")
+        try:
+            frida_mod.get_device_manager().remove_remote_device(addr)
+        except Exception:
+            pass
+        self._gadget_remote_addr = None
+        raise RuntimeError(f"连接 Gadget 超时（25s）：{last_err}。请确认已安装注入版 APK（需声明 INTERNET 权限）且旧会话已断开，或关闭 on_load 阻塞重试")
 
     def _run(self) -> None:
         import frida

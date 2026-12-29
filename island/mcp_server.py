@@ -465,8 +465,8 @@ def build_server(client: IslandClient | None = None) -> Any:
     def get_session(session_id: str) -> Any:
         return client.get(f"/api/sessions/{session_id}")
 
-    @tool("list_sessions", "列出最近的检测会话（含历史会话与正在运行的会话）概要。")
-    def list_sessions(limit: int = 20) -> list:
+    @tool("list_sessions", "列出最近的检测会话（含历史会话与正在运行的会话）概要，返回 {'count': N, 'sessions': [...]}。")
+    def list_sessions(limit: int = 20) -> dict:
         rows = client.get("/api/sessions", params={"limit": max(1, min(int(limit), 200))})
         out = []
         for r in rows:
@@ -483,7 +483,7 @@ def build_server(client: IslandClient | None = None) -> Any:
                 "stats": st.get("stats"),
                 "error": st.get("error") or r.get("error") or "",
             })
-        return out
+        return {"count": len(out), "sessions": out}
 
     @tool("stop_session", "停止指定会话，分离 Frida 并落盘剩余延迟取证截图。历史会话在 GUI 回放不受影响。")
     def stop_session(session_id: str) -> Any:
